@@ -181,6 +181,42 @@ def normal_download_url(request: Request, message: MessageModel) -> Optional[str
     ).path
 
 
+def pending_large_cloud_confirmation_from_history(
+    history: List[MessageModel],
+) -> Optional[Dict]:
+    """Return pending >100M confirmation info only when the immediately preceding assistant turn requested it."""
+    if not history:
+        return None
+    last_msg = history[-1]
+    if last_msg.role != "assistant" or not last_msg.tool_results:
+        return None
+    try:
+        entries = json.loads(last_msg.tool_results)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        res = entry.get("result")
+        if not isinstance(res, dict) or res.get("status") != "needs_confirmation":
+            continue
+        data = res.get("data")
+        if not isinstance(data, dict):
+            continue
+        pending = data.get("pending_confirmation")
+        if isinstance(pending, dict) and pending.get("file_path"):
+            return pending
+        profile = data.get("profile")
+        if isinstance(profile, dict) and profile.get("file_path"):
+            return {
+                "file_path": profile["file_path"],
+                "point_count": profile.get("point_count"),
+            }
+    return None
+
+
 @chat_router.post("/send", response_model=ChatResponse)
 async def send_message(request: ChatRequest, http_request: Request):
     session_id = request.session_id or str(uuid.uuid4())
@@ -223,17 +259,21 @@ async def send_message(request: ChatRequest, http_request: Request):
     print(f"DEBUG: file_context = {file_context}")
 
     history = await db_service.get_messages(session_id)
+    pending_large_cloud = pending_large_cloud_confirmation_from_history(history)
     history_dicts = [
         {"role": msg.role, "content": msg.content} for msg in history[-20:]
     ]
 
     await db_service.add_message(session_id, "user", request.message)
 
-    result = await agent_service.process_message(
-        message=request.message,
-        history=history_dicts,
-        file_context=file_context if file_context else None,
-    )
+    process_kwargs = {
+        "message": request.message,
+        "history": history_dicts,
+        "file_context": file_context if file_context else None,
+    }
+    if pending_large_cloud is not None:
+        process_kwargs["pending_large_cloud_confirmation"] = pending_large_cloud
+    result = await agent_service.process_message(**process_kwargs)
 
     tool_results_json = (
         json.dumps(result.get("tool_results", []), ensure_ascii=False)

@@ -72,11 +72,13 @@ def choose_segmentation_route(
     preference: str = "auto",
     include_small_trees: bool = False,
     allow_large_cloud: bool = False,
+    recover_occluded_crowns: bool = True,
 ) -> dict[str, Any]:
     """Select the target MCP segmentation tool and rationale from file metadata."""
     pref = (preference or "auto").strip().lower()
     if pref not in VALID_PREFERENCES:
         raise ValueError(f"不支持的 preference={preference!r}，可选: {', '.join(VALID_PREFERENCES)}")
+    crown_kwargs = {"recover_occluded_crowns": bool(recover_occluded_crowns)}
 
     if profile["input_type"] == "chm_raster":
         if pref in ("fast", "watershed"):
@@ -84,13 +86,13 @@ def choose_segmentation_route(
                 "action": "run",
                 "selected_tool": "segment_trees_watershed",
                 "reason": "输入为 CHM 栅格且选择快速模式，路由至 Watershed 分水岭分割。",
-                "tool_kwargs": {},
+                "tool_kwargs": crown_kwargs,
             }
         return {
             "action": "run",
             "selected_tool": "segment_trees_pycrown",
             "reason": "输入为 CHM 栅格，自动路由至 PyCrown 单木冠层分割。",
-            "tool_kwargs": {},
+            "tool_kwargs": crown_kwargs,
         }
 
     point_count = int(profile["point_count"] or 0)
@@ -118,7 +120,7 @@ def choose_segmentation_route(
             "action": "run",
             "selected_tool": "segment_trees_watershed",
             "reason": f"按快速预览偏好路由至 Watershed（点云密度 {density:.1f} 点/m²，{point_count:,} 点）。",
-            "tool_kwargs": {},
+            "tool_kwargs": crown_kwargs,
         }
 
     if pref == "pycrown":
@@ -126,7 +128,7 @@ def choose_segmentation_route(
             "action": "run",
             "selected_tool": "segment_trees_pycrown",
             "reason": f"按指定偏好路由至 PyCrown（点云密度 {density:.1f} 点/m²，{point_count:,} 点）。",
-            "tool_kwargs": {},
+            "tool_kwargs": crown_kwargs,
         }
 
     if pref in ("treelearn", "high_purity"):
@@ -168,7 +170,7 @@ def choose_segmentation_route(
             f"检测到点云密度偏低（{density:.1f} 点/m² < {DENSITY_THRESHOLD_PTS_M2:.0f} 点/m²，"
             f"{point_count:,} 点），自动路由至更适合稀疏 ALS 的 PyCrown 单木分割。"
         ),
-        "tool_kwargs": {},
+        "tool_kwargs": crown_kwargs,
     }
 
 
@@ -247,6 +249,10 @@ async def auto_segment_trees(
         bool,
         Field(description="若点云超过 1 亿点，设为 true 表示用户已确认自动启用 0.05 m 体素去重并继续执行。"),
     ] = False,
+    recover_occluded_crowns: Annotated[
+        bool,
+        Field(description="路由至 PyCrown 或 Watershed 时是否启用被遮挡下层树冠恢复（默认 true）。"),
+    ] = True,
 ) -> dict[str, Any]:
     """单木分割智能路由入口：0.2 秒预检文件头元数据并自动调度最合适的分割工具。
 
@@ -265,6 +271,7 @@ async def auto_segment_trees(
             preference=preference,
             include_small_trees=bool(include_small_trees),
             allow_large_cloud=bool(allow_large_cloud),
+            recover_occluded_crowns=bool(recover_occluded_crowns),
         )
 
         if route["action"] == "needs_confirmation":
@@ -301,5 +308,31 @@ async def auto_segment_trees(
         }
 
 
+def _prewarm_stdio_dependencies() -> None:
+    """Pre-load dispatch target modules before FastMCP spawns anyio stdio threads.
+
+    On Windows, lazily importing SciPy/OpenBLAS/GDAL native extensions inside an
+    active MCP stdio ``CallToolRequest`` (while anyio background worker threads
+    are already reading ``stdin``) deadlocks inside the Windows DLL loader
+    (``scipy.linalg.blas`` ``create_module``). Pre-importing on the main thread
+    before ``mcp.run(transport="stdio")`` prevents the deadlock while keeping
+    library-only imports of this module lightweight.
+    """
+    for pkg_mod, local_mod in (
+        ("tools.Segmentation.watershed_segmentation", "watershed_segmentation"),
+        ("tools.Segmentation.pycrown_segmentation", "pycrown_segmentation"),
+        ("tools.Segmentation.segmentanytree_segmentation", "segmentanytree_segmentation"),
+        ("tools.Segmentation.treelearn_segmentation", "treelearn_segmentation"),
+    ):
+        try:
+            __import__(pkg_mod)
+        except Exception:
+            try:
+                __import__(local_mod)
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
+    _prewarm_stdio_dependencies()
     mcp.run(transport="stdio")

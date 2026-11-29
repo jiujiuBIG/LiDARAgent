@@ -8,14 +8,23 @@ current_dir = os.path.dirname(current_file_path)
 project_root = os.path.dirname(os.path.dirname(current_dir))
 sys.path.append(project_root)
 
+import importlib.util
 import numpy as np
 import pandas as pd
 import laspy
+from scipy.spatial import cKDTree
 from mcp.server.fastmcp import FastMCP
 from tools.Preprocessing.read import read_point_cloud
 from tools.Preprocessing.write import dataframe_to_las
 from tools.Preprocessing.utils import clean_point_cloud, get_xyz_array
-import ground_raster
+from tools.Preprocessing.ground import _fallback_ground_filter
+
+try:
+    import ground_raster
+except ImportError:
+    ground_raster = None
+
+_HAS_CSF = importlib.util.find_spec("CSF") is not None
 
 mcp = FastMCP("PointCloudNormalizer")
 
@@ -51,28 +60,56 @@ if __name__ == "__main__":
 '''
 
 
+def _normalize_heights_idw(xyz: np.ndarray, ground: np.ndarray) -> np.ndarray:
+    """Subtract IDW-interpolated ground elevation from XYZ coordinates."""
+    normalized = xyz.astype(np.float64, copy=True)
+    if len(ground) == 0:
+        normalized[:, 2] = normalized[:, 2] - float(np.min(normalized[:, 2]))
+        return normalized
+    k = min(8, len(ground))
+    tree = cKDTree(ground[:, :2].astype(np.float64))
+    dists, idxs = tree.query(xyz[:, :2].astype(np.float64), k=k, workers=-1)
+    if k == 1:
+        gz = ground[idxs, 2]
+    else:
+        dists = np.asarray(dists, dtype=np.float64)
+        gz_neighbors = ground[idxs, 2].astype(np.float64)
+        exact = dists[:, 0] <= 1e-9
+        weights = 1.0 / np.maximum(dists, 1e-6)
+        gz = np.sum(weights * gz_neighbors, axis=1) / np.sum(weights, axis=1)
+        if np.any(exact):
+            gz[exact] = gz_neighbors[exact, 0]
+    normalized[:, 2] = normalized[:, 2] - gz
+    return normalized
+
+
 def _run_csf_in_subprocess(xyz, cloth_resolution):
-    """在子进程中运行CSF，避免日志干扰MCP协议"""
+    """在子进程中运行CSF，避免日志干扰MCP协议；无CSF时自动回退跨平台地面滤波"""
+    if not _HAS_CSF:
+        return _fallback_ground_filter(xyz, cloth_resolution, class_threshold=0.3)
+
     input_data = {
         "xyz": xyz.tolist(),
-        "cloth_resolution": cloth_resolution
+        "cloth_resolution": cloth_resolution,
     }
-    
+
     proc = subprocess.Popen(
-        [sys.executable, '-c', _CSF_SCRIPT],
+        [sys.executable, "-c", _CSF_SCRIPT],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
-    
+
     stdout, stderr = proc.communicate(json.dumps(input_data))
-    
+
     if proc.returncode != 0:
-        raise RuntimeError(f"CSF subprocess failed: {stderr}")
-    
+        return _fallback_ground_filter(xyz, cloth_resolution, class_threshold=0.3)
+
     result = json.loads(stderr)
-    return np.array(result["ground"]), np.array(result["non_ground"])
+    return np.array(result["ground"], dtype=np.int64), np.array(result["non_ground"], dtype=np.int64)
 
 
 @mcp.tool(
@@ -130,7 +167,10 @@ async def normalize_point_cloud(
     ground = xyz[ground_index]
     nonground = xyz[non_ground_index]
 
-    normalized = ground_raster.correct_point_cloud(xyz, ground)
+    if ground_raster is not None:
+        normalized = ground_raster.correct_point_cloud(xyz, ground)
+    else:
+        normalized = _normalize_heights_idw(xyz, ground)
 
     df_normalized = df_clean.copy()
     df_normalized["z"] = normalized[:, 2]

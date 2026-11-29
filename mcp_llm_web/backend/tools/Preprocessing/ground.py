@@ -8,14 +8,17 @@ current_dir = os.path.dirname(current_file_path)
 project_root = os.path.dirname(os.path.dirname(current_dir))
 sys.path.append(project_root)
 
+import importlib.util
 import numpy as np
 import pandas as pd
 import laspy
+from scipy.ndimage import distance_transform_edt, gaussian_filter, grey_opening
 from mcp.server.fastmcp import FastMCP
 from tools.Preprocessing.read import read_point_cloud
 from tools.Preprocessing.write import dataframe_to_las
 from tools.Preprocessing.utils import clean_point_cloud
-import CSF
+
+_HAS_CSF = importlib.util.find_spec("CSF") is not None
 
 mcp = FastMCP("GroundFilter")
 
@@ -53,28 +56,89 @@ if __name__ == "__main__":
 '''
 
 
+def _fallback_ground_filter(
+    xyz: np.ndarray, cloth_resolution: float = 0.1, class_threshold: float = 0.3
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cross-platform NumPy/SciPy morphological ground filter fallback when CSF is unavailable."""
+    n = len(xyz)
+    if n == 0:
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty
+
+    x = xyz[:, 0].astype(np.float64)
+    y = xyz[:, 1].astype(np.float64)
+    z = xyz[:, 2].astype(np.float64)
+
+    cell = max(float(cloth_resolution), 1.0)
+    x_min, y_min = float(np.min(x)), float(np.min(y))
+    cols = np.floor((x - x_min) / cell).astype(np.int64)
+    rows = np.floor((y - y_min) / cell).astype(np.int64)
+    ncols = int(np.max(cols)) + 1
+    nrows = int(np.max(rows)) + 1
+
+    # Cap grid size to protect memory on huge sparse extents
+    max_dim = 2048
+    if nrows > max_dim or ncols > max_dim:
+        span = max(float(np.max(x) - x_min), float(np.max(y) - y_min), 1.0)
+        cell = max(cell, span / max_dim)
+        cols = np.floor((x - x_min) / cell).astype(np.int64)
+        rows = np.floor((y - y_min) / cell).astype(np.int64)
+        ncols = int(np.max(cols)) + 1
+        nrows = int(np.max(rows)) + 1
+
+    grid = np.full((nrows, ncols), np.inf, dtype=np.float64)
+    np.minimum.at(grid, (rows, cols), z)
+    empty_mask = ~np.isfinite(grid)
+    if np.any(empty_mask):
+        _, nearest_idx = distance_transform_edt(empty_mask, return_indices=True)
+        grid = grid[nearest_idx[0], nearest_idx[1]]
+
+    if nrows >= 3 and ncols >= 3:
+        ground_surface = grey_opening(grid, size=(3, 3))
+        ground_surface = gaussian_filter(ground_surface, sigma=1.0, mode="nearest")
+    else:
+        ground_surface = grid
+
+    point_ground_z = ground_surface[rows, cols]
+    thresh = max(float(class_threshold), 0.05)
+    is_ground = (z - point_ground_z) <= thresh
+
+    if not np.any(is_ground):
+        cutoff = float(np.percentile(z, 5.0))
+        is_ground = z <= cutoff
+
+    ground_idx = np.flatnonzero(is_ground).astype(np.int64)
+    non_ground_idx = np.flatnonzero(~is_ground).astype(np.int64)
+    return ground_idx, non_ground_idx
+
+
 def _run_csf_in_subprocess(xyz, cloth_resolution, class_threshold):
+    if not _HAS_CSF:
+        return _fallback_ground_filter(xyz, cloth_resolution, class_threshold)
+
     input_data = {
         "xyz": xyz.tolist(),
         "cloth_resolution": cloth_resolution,
-        "class_threshold": class_threshold
+        "class_threshold": class_threshold,
     }
-    
+
     proc = subprocess.Popen(
-        [sys.executable, '-c', _CSF_SCRIPT],
+        [sys.executable, "-c", _CSF_SCRIPT],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
-    
+
     stdout, stderr = proc.communicate(json.dumps(input_data))
-    
+
     if proc.returncode != 0:
-        raise RuntimeError(f"CSF subprocess failed: {stderr}")
-    
+        return _fallback_ground_filter(xyz, cloth_resolution, class_threshold)
+
     result = json.loads(stderr)
-    return np.array(result["ground"]), np.array(result["non_ground"])
+    return np.array(result["ground"], dtype=np.int64), np.array(result["non_ground"], dtype=np.int64)
 
 
 @mcp.tool(

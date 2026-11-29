@@ -9,6 +9,44 @@ import json
 import re
 
 
+def split_thinking_content(text: Optional[str]) -> tuple[str, str]:
+    """Separate DeepSeek-R1 / <think>...</think> reasoning from the user-facing answer.
+
+    Returns ``(clean_answer, reasoning)``. When the model template opens
+    ``<think>`` in the prompt and only emits a closing ``</think>`` in the
+    completion, everything before the last ``</think>`` is treated as reasoning
+    and everything after it is returned as the clean answer.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "", ""
+
+    reasoning_parts: List[str] = []
+
+    def _collect(match: re.Match) -> str:
+        inner = match.group(1).strip()
+        if inner:
+            reasoning_parts.append(inner)
+        return ""
+
+    # 1. Strip complete <think>...</think> blocks
+    cleaned = re.sub(r"<think>(.*?)</think>", _collect, raw, flags=re.S | re.I).strip()
+
+    # 2. Handle template-opened reasoning that only has a closing </think>
+    if "</think>" in cleaned.lower():
+        parts = re.split(r"</think>", cleaned, flags=re.I)
+        prefix = "\n".join(p.strip() for p in parts[:-1] if p.strip())
+        if prefix:
+            reasoning_parts.append(prefix)
+        cleaned = parts[-1].strip()
+
+    # 3. Remove any stray opening <think> tag if the completion was truncated
+    cleaned = re.sub(r"^<think>\s*", "", cleaned, flags=re.I).strip()
+
+    reasoning = "\n\n".join(reasoning_parts).strip()
+    return (cleaned or raw), reasoning
+
+
 class LLMService:
     def __init__(self):
         self.client = AsyncOpenAI(
@@ -53,8 +91,13 @@ class LLMService:
         )
 
         message = response.choices[0].message
+        raw_content = message.content if message.content else ""
+        clean_content, inline_reasoning = split_thinking_content(raw_content)
+        api_reasoning = getattr(message, "reasoning_content", None) or ""
+        reasoning = "\n\n".join(p for p in (api_reasoning.strip(), inline_reasoning) if p)
         return {
-            "content": message.content if message.content else "",
+            "content": clean_content,
+            "reasoning": reasoning,
             "role": "assistant",
         }
 
@@ -146,10 +189,14 @@ class LLMService:
         segmentation_instructions = ""
         if AUTO_SEGMENTATION_TOOL in tool_names:
             segmentation_instructions += (
-                " For individual-tree segmentation without a named algorithm, select auto_segment_trees. "
+                " For individual-tree segmentation without a named algorithm (including CHM GeoTIFF rasters "
+                "and LAS/LAZ point clouds), ALWAYS select auto_segment_trees rather than guessing PyCrown "
+                "or Watershed directly. "
                 "Use preference 'fast' for a quick preview or 'high_purity' for that explicit preference. "
-                "Set include_small_trees only on request. Set allow_large_cloud to true only when "
-                "the most recent user message explicitly confirms 0.05 m voxel deduplication for the selected input."
+                "Set include_small_trees only on request. Set recover_occluded_crowns to false when the user "
+                "explicitly disables occluded lower-crown recovery/splitting (omit or true otherwise). "
+                "Set allow_large_cloud to true only when the most recent user message explicitly confirms "
+                "0.05 m voxel deduplication for the selected input."
             )
         if DEEP_SEGMENTATION_TOOLS & tool_names:
             segmentation_instructions += (

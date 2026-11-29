@@ -14,25 +14,31 @@ from mcp.server.fastmcp import FastMCP
 from tools.Preprocessing.read import read_point_cloud
 from tools.Preprocessing.utils import clean_point_cloud
 
-import lai_calculator
+try:
+    import lai_calculator
+except ImportError:
+    from tools.ForestParams import _structure_fallbacks as lai_calculator
 
 def has_treeid(file_path: str) -> bool:
     """检查点云文件是否包含 treeid 或 PredInstance 字段"""
     try:
         las = laspy.read(file_path)
         return (
-            hasattr(las, "treeid")
+            hasattr(las, "lidaragent_tree_id")
+            or hasattr(las, "treeid")
             or hasattr(las, "PredInstance")
             or hasattr(las, "treeID")
             or hasattr(las, "TreeID")
         )
-    except:
+    except Exception:
         return False
 
 
 def get_treeid_array(las) -> np.ndarray:
     """从las文件中提取treeid数组"""
-    if hasattr(las, "treeid"):
+    if hasattr(las, "lidaragent_tree_id"):
+        return np.array(las.lidaragent_tree_id)
+    elif hasattr(las, "treeid"):
         return np.array(las.treeid)
     elif hasattr(las, "PredInstance"):
         return np.array(las.PredInstance)

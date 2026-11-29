@@ -1,9 +1,11 @@
 import json
 import re
+from pathlib import Path
 from typing import Dict, Any, Optional, List, AsyncIterator
-from app.services.llm_service import llm_service
+from app.services.llm_service import llm_service, split_thinking_content
 from pydantic import BaseModel
 from app.services.mcp_service import (
+    AUTO_SEGMENTATION_TOOL,
     NORMALS_TOOL,
     PYCROWN_TOOL,
     RASTER_PRODUCT_TOOLS,
@@ -11,6 +13,37 @@ from app.services.mcp_service import (
     WATERSHED_TOOL,
     mcp_service,
 )
+
+
+_LARGE_CLOUD_REJECT_RE = re.compile(
+    r"(取消|不要|算了|放弃|停止|拒绝|暂不|先不|别做|不用了|不继续|\bcancel\b|\babort\b|\bstop\b|\bno\b)",
+    flags=re.I,
+)
+_LARGE_CLOUD_CONFIRM_RE = re.compile(
+    r"(确认|同意|继续|执行|好的|可以|体素去重|0\.05|\bconfirm\b|\bproceed\b|\byes\b)",
+    flags=re.I,
+)
+
+
+def is_explicit_large_cloud_confirmation(message: str, llm_allow_flag: bool = False) -> bool:
+    """Return True only when the user's latest message confirms (and does not cancel) large-cloud dedup."""
+    text = (message or "").strip()
+    if not text or _LARGE_CLOUD_REJECT_RE.search(text):
+        return False
+    return bool(llm_allow_flag or _LARGE_CLOUD_CONFIRM_RE.search(text))
+
+
+def _compact_history(history: Optional[List[Dict[str, str]]], limit: int = 4) -> List[Dict[str, str]]:
+    """Keep a short window of history with any internal <think> blocks stripped."""
+    compact: List[Dict[str, str]] = []
+    for item in (history or [])[-limit:]:
+        role = item.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        clean_text, _ = split_thinking_content(item.get("content", ""))
+        if clean_text:
+            compact.append({"role": role, "content": clean_text})
+    return compact
 
 
 class AgentThought(BaseModel):
@@ -64,7 +97,7 @@ SYSTEM_PROMPT = """你是一个专业的林业生态分析助手，专注于森�
 - **segment_trees_pycrown** - PyCrown 单木树冠分割（Dalponte 圆形区域生长 + 3D 树干回溯补点 + 陡坡地形树顶校正 + 首回波点云凸包平滑与分类导出）
 
 ## 回复要求
-请用简洁专业的中文回复，包括：
+请用简洁专业的中文直接输出最终结论，不要输出内部思考过程，也不要复述上一轮任务，内容包括：
 1. 数据概况
 2. 参数统计（注意单位：树高、冠幅、胸径都是米）
 3. 专业建议
@@ -185,6 +218,7 @@ class AgentService:
         message: str,
         history: List[Dict[str, str]],
         file_context: Optional[List[Dict[str, Any]]] = None,
+        pending_large_cloud_confirmation: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         thoughts = []
         visualizations = []
@@ -214,7 +248,45 @@ class AgentService:
                 }
             )
 
-            if tool_name == NORMALS_TOOL or tool_name in SEGMENTATION_TOOLS | RASTER_PRODUCT_TOOLS:
+            if tool_name in SEGMENTATION_TOOLS:
+                tool_args = dict(tool_call_info.get("arguments") or {})
+                llm_allow_flag = bool(tool_args.get("allow_large_cloud", False))
+                pending_path = (
+                    (pending_large_cloud_confirmation or {}).get("file_path")
+                    if isinstance(pending_large_cloud_confirmation, dict)
+                    else None
+                )
+                current_cloud = None
+                try:
+                    selected_inputs = mcp_service.select_segmentation_inputs(file_context)
+                    current_cloud = selected_inputs.get("point_cloud")
+                except Exception:
+                    current_cloud = None
+
+                same_file_pending = False
+                if pending_path and current_cloud:
+                    try:
+                        same_file_pending = Path(pending_path).resolve() == Path(current_cloud).resolve()
+                    except OSError:
+                        same_file_pending = str(pending_path) == str(current_cloud)
+
+                large_cloud_confirmed = bool(
+                    same_file_pending
+                    and is_explicit_large_cloud_confirmation(message, llm_allow_flag)
+                )
+                if tool_name == AUTO_SEGMENTATION_TOOL and (large_cloud_confirmed or "allow_large_cloud" in tool_args):
+                    # Never trust LLM-only allow_large_cloud=True without backend pending state.
+                    tool_args["allow_large_cloud"] = large_cloud_confirmed
+                call_kwargs: Dict[str, Any] = {"arguments": tool_args}
+                if large_cloud_confirmed:
+                    call_kwargs["large_cloud_confirmed"] = True
+                tool_result = await mcp_service.call_tool(
+                    tool_name,
+                    message,
+                    file_context,
+                    **call_kwargs,
+                )
+            elif tool_name == NORMALS_TOOL or tool_name in RASTER_PRODUCT_TOOLS:
                 tool_result = await mcp_service.call_tool(
                     tool_name, message, file_context, arguments=tool_call_info.get("arguments")
                 )
@@ -275,12 +347,19 @@ class AgentService:
                 tool_result.get("data", {}) if isinstance(tool_result, dict) else {}
             )
 
+            compact_hist = _compact_history(history, limit=4)
             messages = [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                *history,
+                *compact_hist,
                 {
-                    "role": "system",
-                    "content": f"用户意图: {message}\n\n工具调用结果:\n{message_for_llm}\n\n统计数据:\n{json.dumps(tool_data, ensure_ascii=False)}",
+                    "role": "user",
+                    "content": (
+                        f"当前用户请求: {message}\n\n"
+                        f"已执行工具 ({tool_name}) 返回结果:\n{message_for_llm}\n\n"
+                        f"统计数据:\n{json.dumps(tool_data, ensure_ascii=False)}\n\n"
+                        "请仅针对本次工具执行结果给出简洁专业的中文总结，直接输出最终结论与关键指标，"
+                        "不要输出思考过程，也不要复述上一轮任务。"
+                    ),
                 },
             ]
 
@@ -288,6 +367,8 @@ class AgentService:
                 response = {"content": message_for_llm}
             else:
                 response = await llm_service.chat_complete(messages=messages)
+                clean_content, _ = split_thinking_content(response.get("content", ""))
+                response = {**response, "content": clean_content}
 
             thoughts.append(
                 {
@@ -307,13 +388,16 @@ class AgentService:
                 }
             )
 
+            compact_hist = _compact_history(history, limit=6)
             messages = [
                 {"role": "system", "content": SYSTEM_PROMPT},
-                *history,
+                *compact_hist,
                 {"role": "user", "content": message},
             ]
 
             response = await llm_service.chat_complete(messages=messages)
+            clean_content, _ = split_thinking_content(response.get("content", ""))
+            response = {**response, "content": clean_content}
 
             thoughts.append(
                 {

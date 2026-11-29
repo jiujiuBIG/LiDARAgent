@@ -8,13 +8,51 @@ sys.path.append(project_root)
 
 import numpy as np
 import pandas as pd
+from scipy.spatial import cKDTree
 from mcp.server.fastmcp import FastMCP
 from tools.Preprocessing.read import read_point_cloud
 from tools.Preprocessing.write import dataframe_to_las
 from tools.Preprocessing.utils import clean_point_cloud, get_xyz_array
-import open3d as o3d
+
+try:
+    import open3d as o3d
+except ImportError:
+    o3d = None
 
 mcp = FastMCP("PointCloudFilter")
+
+
+def _statistical_outlier_indices(xyz: np.ndarray, nb_neighbors: int, std_ratio: float) -> np.ndarray:
+    n = len(xyz)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    if o3d is not None:
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(xyz)
+        _, indices = pcd.remove_statistical_outlier(nb_neighbors=nb_neighbors, std_ratio=std_ratio)
+        return np.asarray(indices, dtype=np.int64)
+    k = min(max(int(nb_neighbors), 1) + 1, n)
+    if k <= 1:
+        return np.arange(n, dtype=np.int64)
+    tree = cKDTree(xyz)
+    dists, _ = tree.query(xyz, k=k, workers=-1)
+    mean_dists = np.mean(dists[:, 1:], axis=1)
+    threshold = float(np.mean(mean_dists) + float(std_ratio) * np.std(mean_dists))
+    return np.flatnonzero(mean_dists <= threshold)
+
+
+def _radius_outlier_indices(xyz: np.ndarray, nb_points: int, radius: float) -> np.ndarray:
+    n = len(xyz)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    if o3d is not None:
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(xyz)
+        _, indices = pcd.remove_radius_outlier(nb_points=nb_points, radius=radius)
+        return np.asarray(indices, dtype=np.int64)
+    tree = cKDTree(xyz)
+    counts = tree.query_ball_point(xyz, r=float(radius), return_length=True, workers=-1)
+    return np.flatnonzero(np.asarray(counts, dtype=np.int64) >= int(nb_points))
 
 
 @mcp.tool(
@@ -60,14 +98,16 @@ async def statistical_filter(
         }
 
     df_clean = clean_point_cloud(df)
+    if len(df_clean) == 0:
+        return {
+            "status": "error",
+            "output_path": None,
+            "message": "输入点云为空，无法执行统计滤波。",
+            "data": None,
+        }
     xyz = get_xyz_array(df_clean)
 
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(xyz)
-
-    filtered_pcd, indices = pcd.remove_statistical_outlier(
-        nb_neighbors=nb_neighbors, std_ratio=std_ratio
-    )
+    indices = _statistical_outlier_indices(xyz, nb_neighbors=nb_neighbors, std_ratio=std_ratio)
 
     df_filtered = df_clean.iloc[indices].reset_index(drop=True)
 
@@ -135,14 +175,16 @@ async def radius_filter(
         }
 
     df_clean = clean_point_cloud(df)
+    if len(df_clean) == 0:
+        return {
+            "status": "error",
+            "output_path": None,
+            "message": "输入点云为空，无法执行半径滤波。",
+            "data": None,
+        }
     xyz = get_xyz_array(df_clean)
 
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(xyz)
-
-    filtered_pcd, indices = pcd.remove_radius_outlier(
-        nb_points=nb_points, radius=radius
-    )
+    indices = _radius_outlier_indices(xyz, nb_points=nb_points, radius=radius)
 
     df_filtered = df_clean.iloc[indices].reset_index(drop=True)
 

@@ -14,7 +14,10 @@ from mcp.server.fastmcp import FastMCP
 from tools.Preprocessing.read import read_point_cloud
 import rasterio
 from rasterio.transform import from_origin
-import filling_grid
+try:
+    import filling_grid
+except ImportError:
+    from tools.ForestParams import _structure_fallbacks as filling_grid
 from skimage import io
 
 # Initialize MCP server
@@ -64,11 +67,11 @@ async def compute_3d_fill_index(file_path: str, output_path: str = "./", pillar_
             agg_xy = pillar_size    
         ) 
     
+    os.makedirs(output_path, exist_ok=True)
     filling = pd.DataFrame(filling)
-    output_tif = os.path.join(output_path,'Filling.tif')
-    filling.to_csv(os.path.join(output_path,'Filling.csv'), index=False)
-    io.imsave(output_tif, filling.values)
-    print('Filling10_with.tif')
+    output_tif = os.path.join(output_path, 'Filling.tif')
+    filling.to_csv(os.path.join(output_path, 'Filling.csv'), index=False)
+    io.imsave(output_tif, filling.values.astype(np.float32))
 
     index = filling == 0
     filling[index] = np.nan

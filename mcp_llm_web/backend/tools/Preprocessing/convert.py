@@ -9,13 +9,35 @@ sys.path.append(project_root)
 import numpy as np
 import pandas as pd
 import laspy
-import open3d as o3d
 from mcp.server.fastmcp import FastMCP
 from tools.Preprocessing.read import read_point_cloud
 from tools.Preprocessing.write import dataframe_to_las
 from tools.Preprocessing.utils import clean_point_cloud
 
+try:
+    import open3d as o3d
+except ImportError:
+    o3d = None
+
 mcp = FastMCP("PointCloudConverter")
+
+
+def _write_ply(xyz: np.ndarray, output_file: str) -> None:
+    if o3d is not None:
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(xyz)
+        o3d.io.write_point_cloud(output_file, pcd)
+        return
+    with open(output_file, "w", encoding="ascii", newline="\n") as fh:
+        fh.write("ply\n")
+        fh.write("format ascii 1.0\n")
+        fh.write(f"element vertex {len(xyz)}\n")
+        fh.write("property double x\n")
+        fh.write("property double y\n")
+        fh.write("property double z\n")
+        fh.write("end_header\n")
+        for x, y, z in xyz:
+            fh.write(f"{x:.6f} {y:.6f} {z:.6f}\n")
 
 
 @mcp.tool(
@@ -78,10 +100,8 @@ async def convert_point_cloud_format(
     if target_format in ["las", "laz"]:
         dataframe_to_las(df_clean, output_file)
     elif target_format == "ply":
-        pcd = o3d.geometry.PointCloud()
         xyz = df_clean[["x", "y", "z"]].values.astype(np.float64)
-        pcd.points = o3d.utility.Vector3dVector(xyz)
-        o3d.io.write_point_cloud(output_file, pcd)
+        _write_ply(xyz, output_file)
     elif target_format == "txt":
         sep = "\t"
         df_clean.to_csv(

@@ -12,9 +12,32 @@ from mcp.server.fastmcp import FastMCP
 from tools.Preprocessing.read import read_point_cloud
 from tools.Preprocessing.write import dataframe_to_las
 from tools.Preprocessing.utils import clean_point_cloud, get_xyz_array, get_bounding_box
-import open3d as o3d
+
+try:
+    import open3d as o3d
+except ImportError:
+    o3d = None
 
 mcp = FastMCP("PointCloudDownsampler")
+
+
+def _voxel_representative_indices(xyz: np.ndarray, voxel_size: float) -> np.ndarray:
+    if len(xyz) == 0:
+        return np.empty(0, dtype=np.int64)
+    if o3d is not None:
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(xyz)
+        bbox_min, bbox_max = get_bounding_box(xyz)
+        _, indices = pcd.voxel_down_sample_and_trace(
+            voxel_size=voxel_size,
+            bbox_min=bbox_min,
+            bbox_max=bbox_max,
+        )
+        return np.asarray([int(idx[0]) for idx in indices if len(idx) > 0], dtype=np.int64)
+    origin = np.min(xyz, axis=0)
+    keys = np.floor((xyz - origin) / float(voxel_size)).astype(np.int64)
+    _, first_indices = np.unique(keys, axis=0, return_index=True)
+    return np.sort(first_indices)
 
 
 @mcp.tool(
@@ -55,21 +78,25 @@ async def voxel_downsample(
             "data": None,
         }
 
+    if float(voxel_size) <= 0:
+        return {
+            "status": "error",
+            "output_path": None,
+            "message": "体素大小 voxel_size 必须大于 0。",
+            "data": None,
+        }
+
     df_clean = clean_point_cloud(df)
+    if len(df_clean) == 0:
+        return {
+            "status": "error",
+            "output_path": None,
+            "message": "输入点云为空，无法执行体素下采样。",
+            "data": None,
+        }
     xyz = get_xyz_array(df_clean)
 
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(xyz)
-
-    bbox_min, bbox_max = get_bounding_box(xyz)
-
-    down_pcd, indices = pcd.voxel_down_sample_and_trace(
-        voxel_size=voxel_size,
-        bbox_min=bbox_min,
-        bbox_max=bbox_max,
-    )
-
-    representative_indices = [int(idx[0]) for idx in indices if len(idx) > 0]
+    representative_indices = _voxel_representative_indices(xyz, voxel_size=float(voxel_size))
 
     df_downsampled = df_clean.iloc[representative_indices].reset_index(drop=True)
 

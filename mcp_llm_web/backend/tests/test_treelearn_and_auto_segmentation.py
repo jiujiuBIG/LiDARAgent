@@ -304,3 +304,101 @@ def test_downstream_contract_hag_ground_mask_preserve_gt_and_dbh_height(tmp_path
     assert d_res["data"]["height_reference"] == "lidaragent_hag"
     assert abs(d_res["data"]["dbh_mean"] - 0.30) < 0.03
 
+
+def test_auto_segmentation_mcp_stdio_does_not_deadlock_on_dispatch(tmp_path: Path):
+    """Regression: dispatching to watershed/pycrown over live MCP stdio must not hang on Windows DLL load."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import rasterio
+    from rasterio.transform import from_origin
+
+    chm = np.zeros((24, 24), dtype=np.float32)
+    yy, xx = np.ogrid[:24, :24]
+    chm = np.maximum(chm, 14.0 - 0.8 * np.hypot(xx - 8, yy - 8)).astype(np.float32)
+    chm = np.maximum(chm, 12.0 - 0.8 * np.hypot(xx - 16, yy - 16)).astype(np.float32)
+    chm[chm < 1.0] = 0.0
+    chm_path = tmp_path / "tiny_chm.tif"
+    with rasterio.open(
+        chm_path,
+        "w",
+        driver="GTiff",
+        height=24,
+        width=24,
+        count=1,
+        dtype="float32",
+        crs="EPSG:32650",
+        transform=from_origin(500000.0, 4000024.0, 1.0, 1.0),
+        nodata=0.0,
+    ) as dst:
+        dst.write(chm, 1)
+
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(filter(None, (str(BACKEND_DIR), os.environ.get("PYTHONPATH")))),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, str(BACKEND_DIR / "tools" / "Segmentation" / "auto_segmentation.py")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def _send(payload: dict) -> None:
+            proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1"},
+                },
+            }
+        )
+        init_line = proc.stdout.readline().decode("utf-8", errors="replace")
+        assert '"id":1' in init_line
+        _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        out_dir = tmp_path / "out_fast"
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "auto_segment_trees",
+                    "arguments": {
+                        "file_path": str(chm_path),
+                        "output_path": str(out_dir),
+                        "preference": "fast",
+                    },
+                },
+            }
+        )
+        # Must respond while stdin remains open (the bug deadlocked here on Windows).
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            resp_line = pool.submit(proc.stdout.readline).result(timeout=20).decode("utf-8", errors="replace")
+        resp = json.loads(resp_line)
+        text = resp["result"]["content"][0]["text"]
+        payload = json.loads(text)
+        assert payload["status"] == "success"
+        assert payload["data"]["routing"]["selected_tool"] == "segment_trees_watershed"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+

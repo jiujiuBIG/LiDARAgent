@@ -145,6 +145,8 @@ class MCPService:
         query: str,
         file_context: list = None,
         arguments: Optional[Dict[str, Any]] = None,
+        *,
+        large_cloud_confirmed: bool = False,
     ) -> dict:
         print()
         if tool_name not in self.all_tools:
@@ -176,6 +178,13 @@ class MCPService:
                 args = self.parse_raster_product_args(tool_name, file_context, arguments)
             else:
                 args = self.parse_tool_args(tool_name, query, input_schema, file_context)
+
+            if tool_name in SEGMENTATION_TOOLS:
+                gate_response = self._enforce_large_cloud_gate(
+                    tool_name, args, large_cloud_confirmed=large_cloud_confirmed
+                )
+                if gate_response is not None:
+                    return gate_response
         except ValueError as exc:
             return {"status": "error", "output_path": None, "message": str(exc), "data": None}
 
@@ -460,6 +469,69 @@ class MCPService:
             "output_path": str(settings.RESULTS_DIR / uuid4().hex),
         }
 
+    def _enforce_large_cloud_gate(
+        self,
+        tool_name: str,
+        args: Dict[str, Any],
+        *,
+        large_cloud_confirmed: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Backend-enforced >100M point cloud confirmation gate across all segmentation tools."""
+        cloud_path_str = args.get("point_cloud_path") or args.get("file_path")
+        if not cloud_path_str or Path(cloud_path_str).suffix.lower() not in (".las", ".laz"):
+            return None
+
+        from tools.Segmentation.auto_segmentation import (
+            LARGE_CLOUD_CONFIRM_POINTS,
+            inspect_input_file,
+        )
+
+        resolved = Path(cloud_path_str).resolve()
+        try:
+            profile = inspect_input_file(resolved)
+        except Exception:
+            return None
+        point_count = int(profile.get("point_count") or 0)
+        if point_count <= LARGE_CLOUD_CONFIRM_POINTS:
+            return None
+
+        density = float(profile.get("bbox_density_pts_m2") or 0.0)
+        if not large_cloud_confirmed:
+            reason = (
+                f"检测到超大规模点云（{point_count:,} 点，密度 {density:.1f} 点/m²），"
+                "直接分割可能触及内存上限。"
+                "请确认使用 0.05 m 体素去重进行三维分割，或先分块再提交。"
+            )
+            return {
+                "status": "needs_confirmation",
+                "output_path": None,
+                "message": reason,
+                "data": {
+                    "profile": profile,
+                    "routing": {
+                        "action": "needs_confirmation",
+                        "selected_tool": None,
+                        "reason": reason,
+                        "tool_kwargs": {"voxel_dedup_m": 0.05},
+                    },
+                    "pending_confirmation": {
+                        "file_path": str(resolved),
+                        "point_count": point_count,
+                        "requested_tool": tool_name,
+                    },
+                },
+            }
+
+        if tool_name == AUTO_SEGMENTATION_TOOL:
+            args["allow_large_cloud"] = True
+            return None
+        if tool_name in DEEP_SEGMENTATION_TOOLS:
+            args["voxel_dedup_m"] = max(float(args.get("voxel_dedup_m") or 0.0), 0.05)
+            return None
+        raise ValueError(
+            "此算法不支持超大点云体素去重。请先分块，或选择支持去重的三维算法（SegmentAnyTree / TreeLearn / Auto）。"
+        )
+
     def parse_auto_segmentation_args(
         self, file_context: Optional[list], arguments: Optional[dict]
     ) -> dict:
@@ -472,6 +544,7 @@ class MCPService:
         preference = arguments.get("preference", "auto")
         include_small_trees = arguments.get("include_small_trees", False)
         allow_large_cloud = arguments.get("allow_large_cloud", False)
+        recover_occluded_crowns = arguments.get("recover_occluded_crowns", True)
 
         valid_prefs = ("auto", "segmentanytree", "treelearn", "high_purity", "pycrown", "fast", "watershed")
         if not isinstance(preference, str) or preference.strip().lower() not in valid_prefs:
@@ -480,12 +553,15 @@ class MCPService:
             raise ValueError("include_small_trees 必须是布尔值。")
         if type(allow_large_cloud) is not bool:
             raise ValueError("allow_large_cloud 必须是布尔值。")
+        if type(recover_occluded_crowns) is not bool:
+            raise ValueError("recover_occluded_crowns 必须是布尔值。")
 
         return {
             "file_path": primary_file,
             "preference": preference.strip().lower(),
             "include_small_trees": include_small_trees,
             "allow_large_cloud": allow_large_cloud,
+            "recover_occluded_crowns": recover_occluded_crowns,
             "output_path": str(settings.RESULTS_DIR / uuid4().hex),
         }
 

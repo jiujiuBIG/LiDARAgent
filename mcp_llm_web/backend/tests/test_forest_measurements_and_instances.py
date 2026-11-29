@@ -170,6 +170,65 @@ def test_dbh_rejects_oversized_short_arc_section_and_falls_back_to_cylinder(tmp_
     assert row["DBH"] == pytest.approx(0.30, abs=0.03)
 
 
+def test_dbh_recovers_cluttered_stem_and_records_quality_grade(tmp_path, monkeypatch):
+    tool = load_measurement("3.DHB.py")
+    rng = np.random.default_rng(42)
+    # Clean 0.11 m radius stem (DBH = 0.22 m) across 0.85–1.75 m
+    heights_stem = np.repeat([0.85, 1.0, 1.15, 1.45, 1.6, 1.75], 16)
+    angles_stem = np.tile(np.linspace(0, 2 * np.pi, 16, endpoint=False), 6)
+    sx = 0.11 * np.cos(angles_stem) + rng.normal(0, 0.004, len(angles_stem))
+    sy = 0.11 * np.sin(angles_stem) + rng.normal(0, 0.004, len(angles_stem))
+    # Add outer low-branch clutter (within 0.35 m) that would hijack OLS seeding
+    n_clutter = 70
+    c_angles = rng.uniform(0, 2 * np.pi, n_clutter)
+    c_radii = rng.uniform(0.22, 0.34, n_clutter)
+    cx = c_radii * np.cos(c_angles)
+    cy = c_radii * np.sin(c_angles)
+    ch = rng.uniform(0.85, 1.75, n_clutter)
+    frame = pd.DataFrame({
+        "x": np.r_[sx, cx],
+        "y": np.r_[sy, cy],
+        "z": 100.0 + np.r_[heights_stem, ch],
+        "treeid": 1,
+        "heightaboveground": np.r_[heights_stem, ch],
+    })
+    monkeypatch.setattr(tool, "read_point_cloud", lambda *args, **kwargs: frame)
+    result = asyncio.run(tool.extract_forest_dbh("test.las", str(tmp_path)))
+    assert result["status"] == "success", result
+    row = pd.read_csv(result["output_path"]).iloc[0]
+    assert row["measurement_status"] == "measured"
+    assert row["fit_method"] == "bracketed_stem_cylinder"
+    assert row["DBH"] == pytest.approx(0.22, abs=0.03)
+    assert row["fit_quality_grade"] in ("high", "medium")
+
+
+def test_dbh_reconciles_low_arc_section_to_bracketed_cylinder(tmp_path, monkeypatch):
+    tool = load_measurement("3.DHB.py")
+    # 0.12 m radius cylinder (DBH = 0.24 m) across 0.85–1.75 m
+    heights_side = np.repeat([0.85, 1.0, 1.5, 1.7], 20)
+    angles_side = np.tile(np.linspace(0, 2 * np.pi, 20, endpoint=False), 4)
+    side_x = 0.12 * np.cos(angles_side)
+    side_y = 0.12 * np.sin(angles_side)
+    # At 1.3 m, a ~110 deg partial arc that extrapolates a much larger radius (~0.24 m)
+    arc_angles = np.linspace(-0.96, 0.96, 26)
+    arc_x = -0.10 + 0.22 * np.cos(arc_angles)
+    arc_y = 0.22 * np.sin(arc_angles)
+    frame = pd.DataFrame({
+        "x": np.r_[side_x, arc_x],
+        "y": np.r_[side_y, arc_y],
+        "z": 100.0 + np.r_[heights_side, np.full(len(arc_x), 1.3)],
+        "treeid": 1,
+        "heightaboveground": np.r_[heights_side, np.full(len(arc_x), 1.3)],
+    })
+    monkeypatch.setattr(tool, "read_point_cloud", lambda *args, **kwargs: frame)
+    result = asyncio.run(tool.extract_forest_dbh("test.las", str(tmp_path)))
+    assert result["status"] == "success", result
+    row = pd.read_csv(result["output_path"]).iloc[0]
+    assert row["measurement_status"] == "measured"
+    assert row["fit_method"] == "bracketed_stem_cylinder"
+    assert row["DBH"] == pytest.approx(0.24, abs=0.03)
+
+
 def test_crown_threshold_and_fit_share_the_same_points(tmp_path, monkeypatch):
     tool = load_measurement("2.TreeCrown.py")
     z = np.arange(5000, dtype=np.float64)

@@ -126,11 +126,17 @@ def _stage_point_cloud(
     effective_voxel = float(voxel_dedup_m)
 
     if effective_voxel > 0.0:
+        del cloud
         ix = np.maximum(0, np.floor((x - origin[0]) / effective_voxel).astype(np.int64))
+        del x
         iy = np.maximum(0, np.floor((y - origin[1]) / effective_voxel).astype(np.int64))
+        del y
         iz = np.maximum(0, np.floor((z - origin[2]) / effective_voxel).astype(np.int64))
+        del z
         keys = (ix.astype(np.uint64) << 42) | (iy.astype(np.uint64) << 21) | iz.astype(np.uint64)
+        del ix, iy, iz
         uniq_keys, inverse = np.unique(keys, return_inverse=True)
+        del keys
         mask = np.uint64((1 << 21) - 1)
         vx = ((uniq_keys >> 42) & mask).astype(np.float64) * effective_voxel
         vy = ((uniq_keys >> 21) & mask).astype(np.float64) * effective_voxel
@@ -254,9 +260,13 @@ def _remap_and_export(
     write_compat_treeid = "treeid" not in existing_lower
     if write_compat_treeid:
         dims_to_write.append(("treeID", "i4"))
-    for dim_name, dim_type in dims_to_write:
-        if dim_name not in existing_dims:
-            orig_cloud.add_extra_dim(laspy.ExtraBytesParams(name=dim_name, type=dim_type))
+    extra_params = [
+        laspy.ExtraBytesParams(name=dim_name, type=dim_type)
+        for dim_name, dim_type in dims_to_write
+        if dim_name not in existing_dims
+    ]
+    if extra_params:
+        orig_cloud.add_extra_dims(extra_params)
     orig_cloud[TREE_INSTANCE_DIMENSION] = clean_tree_id
     orig_cloud[HEIGHT_DIMENSION] = hag
     orig_cloud["PredInstance"] = clean_tree_id

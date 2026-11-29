@@ -64,8 +64,10 @@ except ImportError:
     sys.modules["mcp.server.fastmcp"] = mcp_fast
 
 from deep_trees import instance_scores
+from tools.Segmentation.pycrown_segmentation import segment_trees_pycrown
 from tools.Segmentation.segmentanytree_segmentation import segment_trees_segmentanytree
 from tools.Segmentation.treelearn_segmentation import segment_trees_treelearn
+from tools.Segmentation.watershed_segmentation import segment_trees_watershed
 
 
 def _load_module(path: Path, name: str):
@@ -190,10 +192,17 @@ def _verify_alignment_and_contract(src_las: laspy.LasData, seg_las: laspy.LasDat
 
 
 def _find_existing_segmented_las(out_dir: Path, model: str) -> Path | None:
+    if model in ("pycrown", "watershed"):
+        cand = out_dir / "tree_instances.las"
+        if cand.is_file():
+            return cand
     cand = out_dir / f"cloud_{model}.las"
     if cand.is_file():
         return cand
     matches = sorted(out_dir.glob(f"*_{model}.la*"))
+    if matches:
+        return matches[0]
+    matches = sorted(out_dir.glob("*tree_instances*.la*"))
     return matches[0] if matches else None
 
 
@@ -208,6 +217,56 @@ def _error_stats(errors: np.ndarray) -> dict:
     }
 
 
+def _compute_dual_scope_dbh_comparison(
+    cand_df: pd.DataFrame,
+    base_csv: Path,
+) -> dict | None:
+    if not base_csv.is_file():
+        return None
+    base_df = pd.read_csv(base_csv)
+    base_field = base_df[base_df["has_field_dbh"] == True].set_index("reference_id")
+    cand_field = cand_df[cand_df["has_field_dbh"] == True].set_index("reference_id")
+
+    base_measured = set(base_field[base_field["dbh_status"] == "measured"].index.astype(int))
+    cand_measured = set(cand_field[cand_field["dbh_status"] == "measured"].index.astype(int))
+
+    common_ids = sorted(base_measured & cand_measured)
+    gained_ids = sorted(cand_measured - base_measured)
+    lost_ids = sorted(base_measured - cand_measured)
+
+    base_common_errs = base_field.loc[common_ids, "dbh_error_cm"].dropna().to_numpy(dtype=np.float64) if common_ids else np.array([], dtype=np.float64)
+    cand_common_errs = cand_field.loc[common_ids, "dbh_error_cm"].dropna().to_numpy(dtype=np.float64) if common_ids else np.array([], dtype=np.float64)
+    gained_errs = cand_field.loc[gained_ids, "dbh_error_cm"].dropna().to_numpy(dtype=np.float64) if gained_ids else np.array([], dtype=np.float64)
+
+    base_common_stats = _error_stats(base_common_errs)
+    cand_common_stats = _error_stats(cand_common_errs)
+    gained_stats = _error_stats(gained_errs)
+    delta_common_mae = (
+        round(cand_common_stats["mae"] - base_common_stats["mae"], 3)
+        if (cand_common_stats["mae"] is not None and base_common_stats["mae"] is not None)
+        else None
+    )
+    return {
+        "baseline_csv": str(base_csv),
+        "common_subset": {
+            "n": len(common_ids),
+            "tree_ids": common_ids,
+            "baseline_error_cm": base_common_stats,
+            "candidate_error_cm": cand_common_stats,
+            "delta_mae_cm": delta_common_mae,
+        },
+        "newly_recovered_subset": {
+            "n": len(gained_ids),
+            "tree_ids": gained_ids,
+            "candidate_error_cm": gained_stats,
+        },
+        "lost_subset": {
+            "n": len(lost_ids),
+            "tree_ids": lost_ids,
+        },
+    }
+
+
 async def eval_one(
     plot: dict,
     model: str,
@@ -215,6 +274,8 @@ async def eval_one(
     *,
     reuse_existing: bool = False,
     seg_root: Path | None = None,
+    baseline_root: Path | None = None,
+    recover_occluded_crowns: bool = True,
 ) -> dict:
     out_dir = out_root / plot["key"] / model
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -230,33 +291,73 @@ async def eval_one(
     else:
         if model == "segmentanytree":
             seg_res = await segment_trees_segmentanytree(str(plot["source_laz"]), output_path=str(out_dir))
-        else:
+        elif model == "treelearn":
             seg_res = await segment_trees_treelearn(str(plot["source_laz"]), output_path=str(out_dir))
+        elif model == "pycrown":
+            seg_res = await segment_trees_pycrown(
+                str(plot["source_laz"]),
+                output_path=str(out_dir),
+                recover_occluded_crowns=recover_occluded_crowns,
+            )
+        elif model == "watershed":
+            seg_res = await segment_trees_watershed(
+                str(plot["source_laz"]),
+                output_path=str(out_dir),
+                recover_occluded_crowns=recover_occluded_crowns,
+            )
+        else:
+            raise ValueError(f"Unsupported model: {model}")
 
         if seg_res["status"] != "success":
             print(f"    ERROR: {seg_res['message']}", flush=True)
             return {"status": "error", "message": seg_res["message"]}
-        seg_las_path = Path(seg_res["data"]["segmented_cloud"])
-        seg_meta = {
-            "reused_segmented_cloud": False,
-            "segmented_cloud": str(seg_las_path),
-            "elapsed_sec": seg_res["data"].get("total_elapsed_sec"),
-            "hag_method": seg_res["data"].get("hag_method"),
-            "breast_height_labelled_points": seg_res["data"].get("breast_height_labelled_points"),
-            "trees_with_breast_height_points": seg_res["data"].get("trees_with_breast_height_points"),
-        }
+        if model in ("pycrown", "watershed"):
+            inst_info = (seg_res.get("data") or {}).get("point_instance_export") or {}
+            cand_name = inst_info.get("filename") or "tree_instances.las"
+            seg_las_path = out_dir / cand_name
+            if not seg_las_path.is_file():
+                seg_las_path = _find_existing_segmented_las(out_dir, model)
+            if seg_las_path is None or not seg_las_path.is_file():
+                raise RuntimeError(f"Could not locate exported instance LAS for {plot['key']}/{model} in {out_dir}")
+            seg_meta = {
+                "reused_segmented_cloud": False,
+                "segmented_cloud": str(seg_las_path),
+                "recover_occluded_crowns": bool(recover_occluded_crowns),
+                "breast_height_labelled_points": inst_info.get("breast_height_labelled_points"),
+                "occluded_tree_count": inst_info.get("occluded_tree_count"),
+            }
+        else:
+            seg_las_path = Path(seg_res["data"]["segmented_cloud"])
+            seg_meta = {
+                "reused_segmented_cloud": False,
+                "segmented_cloud": str(seg_las_path),
+                "elapsed_sec": seg_res["data"].get("total_elapsed_sec"),
+                "hag_method": seg_res["data"].get("hag_method"),
+                "breast_height_labelled_points": seg_res["data"].get("breast_height_labelled_points"),
+                "trees_with_breast_height_points": seg_res["data"].get("trees_with_breast_height_points"),
+            }
 
     src_las = laspy.read(plot["source_laz"])
     seg_las = laspy.read(seg_las_path)
 
     # 0. Alignment & contract verification before scoring
     contract = _verify_alignment_and_contract(src_las, seg_las)
+    summary_csv_path = seg_las_path.parent / "tree_summary.csv"
+    if summary_csv_path.is_file():
+        sum_df = pd.read_csv(summary_csv_path)
+        sum_ids = set(int(x) for x in sum_df["tree_id"].dropna().tolist())
+        las_ids = set(int(x) for x in np.unique(np.asarray(seg_las["lidaragent_tree_id"], dtype=np.int64)) if x > 0)
+        contract["tree_summary_csv_consistent"] = (sum_ids == las_ids)
+        if not contract["tree_summary_csv_consistent"]:
+            contract["passed"] = False
     if not contract["passed"]:
         raise RuntimeError(f"Contract check failed for {plot['key']}/{model}: {contract}")
 
     gt_ids = _get_gt_tree_id(src_las)
     pred_ids = np.asarray(seg_las["lidaragent_tree_id"], dtype=np.int64)
     hag_vals = np.asarray(seg_las["lidaragent_hag"], dtype=np.float64)
+    bh_labelled = int(np.count_nonzero((pred_ids > 0) & np.isfinite(hag_vals) & (hag_vals >= 1.2) & (hag_vals <= 1.4)))
+    seg_meta["breast_height_labelled_points"] = bh_labelled
 
     # Reference tree heights from source GT + lidaragent_hag (point-cloud geometric reference)
     ref_tree_ids = sorted(int(x) for x in np.unique(gt_ids) if x > 0)
@@ -332,6 +433,7 @@ async def eval_one(
             c_status = "measured" if (c_maj is not None and c_maj > 0) else "fit_failed"
 
         # DBH branch
+        d_inlier_frac = d_fit_rmse = d_arc_deg = d_quality = None
         if not matched:
             d_status = "unmatched_instance"
             d_valid_hag, d_bh_pts, d_method, est_dbh_cm, d_err = None, None, None, None, None
@@ -350,6 +452,10 @@ async def eval_one(
             dbh_m = rec_d.get("DBH")
             est_dbh_cm = float(dbh_m) * 100.0 if pd.notna(dbh_m) and float(dbh_m) > 0 else None
             d_err = (est_dbh_cm - field_cm) if (est_dbh_cm is not None and field_cm is not None) else None
+            d_inlier_frac = round(float(rec_d["inlier_fraction"]), 4) if pd.notna(rec_d.get("inlier_fraction")) else None
+            d_fit_rmse = round(float(rec_d["fit_rmse_m"]), 4) if pd.notna(rec_d.get("fit_rmse_m")) else None
+            d_arc_deg = round(float(rec_d["arc_degrees"]), 2) if pd.notna(rec_d.get("arc_degrees")) else None
+            d_quality = str(rec_d["fit_quality_grade"]) if pd.notna(rec_d.get("fit_quality_grade")) else None
 
         per_tree_rows.append({
             "reference_id": rid,
@@ -372,6 +478,10 @@ async def eval_one(
             "dbh_status": d_status,
             "estimated_dbh_cm": round(est_dbh_cm, 2) if est_dbh_cm is not None else None,
             "dbh_error_cm": round(d_err, 2) if d_err is not None else None,
+            "dbh_inlier_fraction": d_inlier_frac,
+            "dbh_fit_rmse_m": d_fit_rmse,
+            "dbh_arc_degrees": d_arc_deg,
+            "dbh_fit_quality_grade": d_quality,
         })
 
     per_tree_df = pd.DataFrame(per_tree_rows)
@@ -398,6 +508,12 @@ async def eval_one(
     d_field_measured = field_funnel_df[field_funnel_df["dbh_status"] == "measured"]
     d_errs = d_field_measured["dbh_error_cm"].dropna().to_numpy(dtype=np.float64)
     d_stats = _error_stats(d_errs)
+
+    dual_scope = (
+        _compute_dual_scope_dbh_comparison(per_tree_df, baseline_root / plot["key"] / model / "per_tree_funnel.csv")
+        if baseline_root is not None
+        else None
+    )
 
     result = {
         "status": "success",
@@ -443,15 +559,26 @@ async def eval_one(
                 "fit_method_counts": {k: int(v) for k, v in d_field_measured["dbh_fit_method"].value_counts().to_dict().items()},
                 "error_cm": d_stats,
             },
+            "dual_scope_comparison": dual_scope,
         },
         "per_tree_funnel_csv": str(per_tree_csv),
     }
+    dual_msg = ""
+    if dual_scope is not None:
+        cs = dual_scope["common_subset"]
+        gs = dual_scope["newly_recovered_subset"]
+        ls = dual_scope["lost_subset"]
+        dual_msg = (
+            f" | Common(n={cs['n']}): {cs['baseline_error_cm']['mae']}->{cs['candidate_error_cm']['mae']} cm "
+            f"(d={cs['delta_mae_cm']}) | Gained(n={gs['n']}, ids={gs['tree_ids']}): MAE={gs['candidate_error_cm']['mae']} cm"
+            + (f" | Lost(ids={ls['tree_ids']})" if ls["n"] else "")
+        )
     print(
-        f"    DONE {plot['key']}/{model}: "
+        f"    DONE {plot['key']}/{model}: BH_pts={bh_labelled} | "
         f"TP={pm['tp']}/{pm['reference_trees']} (F1={pm['f1']:.4f}, IoU={pm['mean_matched_iou']:.4f}) | "
         f"H={len(h_measured)}/{n_ref} | Crown={len(c_measured)}/{n_ref} | "
         f"DBH(field)={len(d_field_measured)}/{n_field} {result['dbh_branch']['field_truth_subset']['status_counts']} | "
-        f"MAE={d_stats['mae']} cm RMSE={d_stats['rmse']} cm",
+        f"MAE={d_stats['mae']} cm RMSE={d_stats['rmse']} cm{dual_msg}",
         flush=True,
     )
     return result
@@ -472,10 +599,22 @@ async def main():
         default=None,
         help="Optional root directory to read existing segmented LAS files from when --reuse-existing is set",
     )
+    parser.add_argument(
+        "--baseline-root",
+        default=None,
+        help="Optional baseline funnel root directory for dual-scope (common vs newly recovered) DBH MAE comparison",
+    )
+    parser.add_argument(
+        "--no-recover-occluded-crowns",
+        action="store_true",
+        help="Disable recover_occluded_crowns when running pycrown/watershed",
+    )
     args = parser.parse_args()
 
     out_root = Path(args.out_root)
     seg_root = Path(args.seg_root) if args.seg_root else None
+    baseline_root = Path(args.baseline_root) if args.baseline_root else None
+    recover_occluded = not args.no_recover_occluded_crowns
     out_root.mkdir(parents=True, exist_ok=True)
     plot_keys = [k.strip() for k in args.plots.split(",") if k.strip()]
     models = [m.strip() for m in args.models.split(",") if m.strip()]
@@ -488,6 +627,8 @@ async def main():
             "python_version": sys.version.split()[0],
             "shimmed_imports": SHIMMED_IMPORTS,
             "point_matching_scope": "point-level IoU >= 0.50, negative reference IDs excluded",
+            "baseline_root": str(baseline_root) if baseline_root else None,
+            "recover_occluded_crowns": recover_occluded,
         },
         "plots": {},
     }
@@ -500,7 +641,13 @@ async def main():
         }
         for model in models:
             summary["plots"][pk][model] = await eval_one(
-                plot, model, out_root, reuse_existing=args.reuse_existing, seg_root=seg_root
+                plot,
+                model,
+                out_root,
+                reuse_existing=args.reuse_existing,
+                seg_root=seg_root,
+                baseline_root=baseline_root,
+                recover_occluded_crowns=recover_occluded,
             )
 
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -318,8 +318,78 @@ def fit_dbh_sections(xyz, treeid):
     return pd.DataFrame(results)
 
 
+def _classify_fit_quality(row: pd.Series) -> str:
+    """Assign a human-readable fit quality grade for each measured DBH row."""
+    dbh = row.get("DBH")
+    if pd.isna(dbh) or not np.isfinite(float(dbh)) or float(dbh) <= 0:
+        return ""
+    arc = row.get("arc_degrees")
+    rmse = row.get("fit_rmse_m")
+    inlier = row.get("inlier_fraction")
+    arc_val = float(arc) if pd.notna(arc) and np.isfinite(float(arc)) else 0.0
+    rmse_val = float(rmse) if pd.notna(rmse) and np.isfinite(float(rmse)) else np.inf
+    inlier_val = float(inlier) if pd.notna(inlier) and np.isfinite(float(inlier)) else 0.0
+    if arc_val >= 240.0 and rmse_val <= 0.020 and inlier_val >= 0.60:
+        return "high"
+    if arc_val >= 150.0 and rmse_val <= 0.030:
+        return "medium"
+    return "low"
+
+
+def _subslice_stem_seeds(xy: np.ndarray, height: np.ndarray, axis: np.ndarray):
+    """Collect robust initial (cx, cy, r) seeds from the flattened band, inner core, and 0.2 m slices."""
+    flattened = xy - height[:, None] * axis
+    seeds = []
+
+    section = fit_stem_section(flattened)
+    if section:
+        seeds.append((section["cx"], section["cy"], section["radius"]))
+    else:
+        cx, cy, radius, _, _ = fit_circle_least_squares(flattened)
+        if radius is not None:
+            seeds.append((cx, cy, radius))
+
+    # Inner-core robust seed: trim outer 35% radial clutter (low branches/twigs)
+    med = np.median(flattened, axis=0)
+    dists = np.linalg.norm(flattened - med, axis=1)
+    q65 = float(np.percentile(dists, 65))
+    core = flattened[dists <= max(q65, 0.08)]
+    if len(core) >= 12:
+        sec_core = fit_stem_section(core)
+        if sec_core:
+            seeds.append((sec_core["cx"], sec_core["cy"], sec_core["radius"]))
+        else:
+            cx, cy, radius, _, _ = fit_circle_least_squares(core)
+            if radius is not None:
+                seeds.append((cx, cy, radius))
+
+    # Multi-slice (0.2 m) seeds across the 1.0 m stem band
+    sub_fits = []
+    for h0 in (-0.5, -0.3, -0.1, 0.1, 0.3):
+        sl = flattened[(height >= h0) & (height < h0 + 0.2)]
+        if len(sl) >= 15:
+            cl = extract_primary_stem_cluster(sl)
+            if np.count_nonzero(cl) >= 15:
+                s = fit_stem_section(sl[cl])
+                if s is not None and s["arc_degrees"] >= 180.0:
+                    sub_fits.append((s["cx"], s["cy"], s["radius"]))
+    if sub_fits:
+        arr = np.asarray(sub_fits, dtype=np.float64)
+        seeds.append((float(np.median(arr[:, 0])), float(np.median(arr[:, 1])), float(np.median(arr[:, 2]))))
+
+    unique_seeds = []
+    for cx, cy, r in seeds:
+        r_clamped = float(np.clip(r, DBH_MIN_RADIUS_M, DBH_MAX_RADIUS_M))
+        if not any(
+            abs(cx - u[0]) < 0.015 and abs(cy - u[1]) < 0.015 and abs(r_clamped - u[2]) < 0.015
+            for u in unique_seeds
+        ):
+            unique_seeds.append((float(cx), float(cy), r_clamped))
+    return unique_seeds
+
+
 def fit_bracketed_stem(xyz: np.ndarray):
-    """Estimate a local cylinder through the reference breast height."""
+    """Estimate a local cylinder through the reference breast height with multi-slice seeding and outlier trimming."""
     cluster = extract_primary_stem_cluster(xyz[:, :2])
     if np.count_nonzero(cluster) >= 2 * MIN_STEM_SIDE_POINTS:
         xyz = xyz[cluster]
@@ -332,13 +402,13 @@ def fit_bracketed_stem(xyz: np.ndarray):
     xy = xyz[:, :2] - origin
     height = xyz[:, 2] - BREAST_HEIGHT_M
     slope = (np.median(xy[above], axis=0) - np.median(xy[below], axis=0))
-    slope /= np.median(height[above]) - np.median(height[below])
-    slope = np.clip(slope, -0.6, 0.6)
+    denom = float(np.median(height[above]) - np.median(height[below]))
+    slope = np.clip(slope / denom, -0.6, 0.6) if abs(denom) > 1e-6 else np.zeros(2)
 
-    def radial_error(params):
-        slope = params[3:]
-        local = xy - params[:2] - height[:, None] * slope
-        distance_sq = (local * local).sum(axis=1) - (local @ slope)**2 / (1 + slope @ slope)
+    def radial_error(params, pts_xy=xy, pts_h=height):
+        s = params[3:]
+        local = pts_xy - params[:2] - pts_h[:, None] * s
+        distance_sq = (local * local).sum(axis=1) - (local @ s) ** 2 / (1 + s @ s)
         return np.sqrt(np.maximum(distance_sq, 0)) - params[2]
 
     tolerance = STEM_BAND_INLIER_TOLERANCE_M
@@ -346,50 +416,109 @@ def fit_bracketed_stem(xyz: np.ndarray):
               [np.inf, np.inf, DBH_MAX_RADIUS_M, 0.65, 0.65])
     candidates = []
     for axis in (slope, np.zeros(2)):
-        flattened = xy - height[:, None] * axis
-        section = fit_stem_section(flattened)
-        if section:
-            cx, cy, radius = section["cx"], section["cy"], section["radius"]
-        else:
-            cx, cy, radius, _, _ = fit_circle_least_squares(flattened)
-        if radius is None:
-            continue
-        start = np.r_[cx, cy, np.clip(radius, DBH_MIN_RADIUS_M, DBH_MAX_RADIUS_M), axis]
-        fit = least_squares(radial_error, start, loss="cauchy", f_scale=0.02, bounds=bounds)
-        if not fit.success:
-            continue
+        for cx, cy, radius in _subslice_stem_seeds(xy, height, axis):
+            start = np.r_[cx, cy, radius, axis]
+            fit = least_squares(radial_error, start, loss="cauchy", f_scale=0.02, bounds=bounds)
+            if not fit.success:
+                continue
 
-        errors = radial_error(fit.x)
-        eff_tol = float(min(0.055, max(tolerance, 0.22 * fit.x[2])))
-        support = np.abs(errors) <= eff_tol
-        count = int(np.count_nonzero(support))
-        lower_support, upper_support = support & below, support & above
-        supported_sides = min(np.count_nonzero(lower_support), np.count_nonzero(upper_support))
-        side_residual = max(np.median(np.abs(errors[group])) for group in (below, above))
-        if supported_sides < MIN_STEM_SIDE_POINTS:
-            continue
-        if height[upper_support].min() - height[lower_support].max() > MAX_STEM_EVIDENCE_GAP_M:
-            continue
-        unleaned = xy[support] - fit.x[:2] - height[support, None] * fit.x[3:]
-        angles = np.sort(np.arctan2(unleaned[:, 1], unleaned[:, 0]))
-        arc = 2 * np.pi - np.diff(np.r_[angles, angles[0] + 2 * np.pi]).max()
-        if arc < np.pi / 2:
-            continue
-        strong_wrap = count >= 60 and supported_sides >= 2 * MIN_STEM_SIDE_POINTS and arc >= np.pi
-        min_inlier_ratio = 0.45 if strong_wrap else 0.55
-        max_side_residual = eff_tol * 1.25 if strong_wrap else eff_tol
-        if count < min_inlier_ratio * len(xyz) or side_residual > max_side_residual:
-            continue
-        rmse = float(np.sqrt(np.mean(errors[support] ** 2)))
-        score = float(np.minimum(np.abs(errors), tolerance).mean())
-        candidates.append((score, {
-            "circle_id": 0, "n_points": count,
-            "cx": float(fit.x[0] + origin[0]), "cy": float(fit.x[1] + origin[1]),
-            "radius": float(fit.x[2]), "DBH": float(2 * fit.x[2]), "r2": np.nan, "vote": np.nan,
-            "inlier_fraction": count / len(xyz), "fit_rmse_m": rmse,
-            "arc_degrees": float(np.degrees(arc)), "fit_method": "bracketed_stem_cylinder",
-        }))
+            # Second pass: trim obvious branch/foliage outliers and refit stem core
+            e0 = radial_error(fit.x)
+            core_tol = float(min(0.06, max(0.04, 0.30 * fit.x[2])))
+            core_mask = np.abs(e0) <= core_tol
+            if (
+                np.count_nonzero(core_mask & below) >= MIN_STEM_SIDE_POINTS
+                and np.count_nonzero(core_mask & above) >= MIN_STEM_SIDE_POINTS
+            ):
+                fit_ref = least_squares(
+                    lambda p: radial_error(p, xy[core_mask], height[core_mask]),
+                    fit.x,
+                    loss="soft_l1",
+                    f_scale=0.01,
+                    bounds=bounds,
+                )
+                if fit_ref.success:
+                    fit = fit_ref
+
+            errors = radial_error(fit.x)
+            eff_tol = float(min(0.055, max(tolerance, 0.22 * fit.x[2])))
+            support = np.abs(errors) <= eff_tol
+            count = int(np.count_nonzero(support))
+            lower_support, upper_support = support & below, support & above
+            supported_sides = min(np.count_nonzero(lower_support), np.count_nonzero(upper_support))
+            if supported_sides < MIN_STEM_SIDE_POINTS:
+                continue
+            if height[upper_support].min() - height[lower_support].max() > MAX_STEM_EVIDENCE_GAP_M:
+                continue
+            unleaned = xy[support] - fit.x[:2] - height[support, None] * fit.x[3:]
+            angles = np.sort(np.arctan2(unleaned[:, 1], unleaned[:, 0]))
+            arc = 2 * np.pi - np.diff(np.r_[angles, angles[0] + 2 * np.pi]).max()
+            if arc < np.pi / 2:
+                continue
+
+            side_residual = max(np.median(np.abs(errors[group])) for group in (below, above))
+            rmse = float(np.sqrt(np.mean(errors[support] ** 2)))
+            strong_wrap = count >= 60 and supported_sides >= 2 * MIN_STEM_SIDE_POINTS and arc >= np.pi
+            min_inlier_ratio = 0.45 if strong_wrap else 0.55
+            max_side_residual = eff_tol * 1.25 if strong_wrap else eff_tol
+            standard_ok = (count >= min_inlier_ratio * len(xyz)) and (side_residual <= max_side_residual)
+            clutter_core_ok = (
+                count >= 45
+                and count >= 0.35 * len(xyz)
+                and supported_sides >= 12
+                and arc >= (4.0 * np.pi / 3.0)
+                and rmse <= 0.025
+            )
+            if not (standard_ok or clutter_core_ok):
+                continue
+
+            score = float(np.minimum(np.abs(errors), tolerance).mean())
+            candidates.append((score, {
+                "circle_id": 0, "n_points": count,
+                "cx": float(fit.x[0] + origin[0]), "cy": float(fit.x[1] + origin[1]),
+                "radius": float(fit.x[2]), "DBH": float(2 * fit.x[2]), "r2": np.nan, "vote": np.nan,
+                "inlier_fraction": count / len(xyz), "fit_rmse_m": rmse,
+                "arc_degrees": float(np.degrees(arc)), "fit_method": "bracketed_stem_cylinder",
+            }))
     return min(candidates, key=lambda entry: entry[0])[1] if candidates else None
+
+
+def reconcile_weak_section_fits(xyz, tree_ids, section_results: pd.DataFrame) -> pd.DataFrame:
+    """Cross-check weak/partial-arc breast-height section fits against 3D bracketed stem cylinders."""
+    if section_results.empty:
+        return section_results
+    needed_cols = {"arc_degrees", "inlier_fraction", "n_points", "DBH"}
+    if not needed_cols.issubset(section_results.columns):
+        return section_results
+
+    in_band = np.isfinite(xyz).all(axis=1) & (np.abs(xyz[:, 2] - BREAST_HEIGHT_M) <= STEM_BAND_HALF_HEIGHT_M)
+    if not in_band.any():
+        return section_results
+
+    updated = section_results.copy()
+    for idx, row in updated.iterrows():
+        arc_deg = float(row["arc_degrees"]) if pd.notna(row["arc_degrees"]) else 360.0
+        inlier_frac = float(row["inlier_fraction"]) if pd.notna(row["inlier_fraction"]) else 1.0
+        n_pts = int(row["n_points"]) if pd.notna(row["n_points"]) else MIN_DBH_POINTS
+        if not (arc_deg < 180.0 or inlier_frac < 0.70 or n_pts < 25):
+            continue
+        tid = row["treeid"]
+        band_pts = xyz[in_band & (tree_ids == tid)]
+        if len(band_pts) < 2 * MIN_STEM_SIDE_POINTS:
+            continue
+        cyl = fit_bracketed_stem(band_pts)
+        if cyl is None:
+            continue
+        prefer_cyl = (arc_deg < 180.0 and cyl["arc_degrees"] >= 240.0) or (
+            abs(float(row["DBH"]) - cyl["DBH"]) >= 0.05
+            and cyl["arc_degrees"] >= 270.0
+            and cyl["arc_degrees"] >= arc_deg + 25.0
+            and cyl["inlier_fraction"] >= 0.55
+        )
+        if prefer_cyl:
+            for k, v in cyl.items():
+                updated.at[idx, k] = v
+    return updated
 
 
 def fit_missing_dbh_from_stem_band(xyz, tree_ids, measured_ids):
@@ -471,6 +600,7 @@ async def extract_forest_dbh(
         fitted = fit_dbh_sections(xyz=xyz[fit_points], treeid=tree_ids[fit_points])
         if not fitted.empty:
             results = fitted.assign(fit_method="breast_height_section_circle")
+            results = reconcile_weak_section_fits(xyz, tree_ids, results)
     fallback = fit_missing_dbh_from_stem_band(xyz, tree_ids, results["treeid"].to_numpy())
     if not fallback.empty:
         results = pd.concat([results, fallback], ignore_index=True) if not results.empty else fallback
@@ -484,6 +614,7 @@ async def extract_forest_dbh(
         ["measured", "missing_height_above_ground", "no_breast_height_points", "insufficient_breast_height_points"],
         default="fit_failed",
     )
+    per_tree["fit_quality_grade"] = per_tree.apply(_classify_fit_quality, axis=1)
     os.makedirs(output_path, exist_ok=True)
     output_csv = os.path.join(output_path, "forest_dbh_results.csv")
     per_tree.to_csv(output_csv, index=False)

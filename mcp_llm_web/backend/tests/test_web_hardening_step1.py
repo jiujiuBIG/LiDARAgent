@@ -280,3 +280,54 @@ def test_auto_segmentation_accepts_and_forwards_recover_occluded_crowns(tmp_path
     )
     assert als_route["selected_tool"] == "segment_trees_pycrown"
     assert als_route["tool_kwargs"] == {"recover_occluded_crowns": False}
+
+
+def test_restored_tools_output_to_results_dir_and_are_downloadable(tmp_path: Path, monkeypatch):
+    from app.api.chat import downloadable_tool_result
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "RESULTS_DIR", tmp_path)
+    src = tmp_path / "in.las"
+    src.write_bytes(b"las")
+    fctx = [{"id": "f1", "filename": "in.las", "file_type": "las", "file_path": str(src)}]
+
+    svc = MCPService()
+    for tool in ("voxel_downsample", "statistical_filter", "extract_gap_fraction", "extract_lai"):
+        args = svc.parse_tool_args(tool, "run", {}, fctx)
+        assert Path(args["output_path"]).resolve().is_relative_to(tmp_path.resolve())
+        assert args["file_path"] == str(src)
+
+    conv_args = svc.parse_tool_args("convert_point_cloud_format", "convert", {}, fctx)
+    assert conv_args["input_path"] == str(src)
+    assert "file_path" not in conv_args
+    assert Path(conv_args["output_path"]).resolve().is_relative_to(tmp_path.resolve())
+
+    # Verify chat.py download whitelist accepts both preprocessing and forest structure outputs
+    out_las = tmp_path / "job1" / "out_downsampled.las"
+    out_las.parent.mkdir(parents=True, exist_ok=True)
+    out_las.write_bytes(b"lasdata")
+    msg_pre = MessageModel(
+        id=10,
+        session_id="s1",
+        role="assistant",
+        content="done",
+        timestamp=datetime.now(),
+        tool_results=json.dumps([{"tool": "voxel_downsample", "result": {"status": "success", "output_path": str(out_las)}}]),
+    )
+    dl_pre = downloadable_tool_result(msg_pre)
+    assert dl_pre is not None and dl_pre[0] == out_las.resolve()
+
+    out_csv = tmp_path / "job2" / "gap_fraction.csv"
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    out_csv.write_text("gap_fraction\n0.25\n", encoding="utf-8")
+    msg_struct = MessageModel(
+        id=11,
+        session_id="s1",
+        role="assistant",
+        content="done",
+        timestamp=datetime.now(),
+        tool_results=json.dumps([{"tool": "extract_gap_fraction", "result": {"status": "success", "output_path": str(out_csv)}}]),
+    )
+    dl_struct = downloadable_tool_result(msg_struct)
+    assert dl_struct is not None and dl_struct[0] == out_csv.resolve()
+

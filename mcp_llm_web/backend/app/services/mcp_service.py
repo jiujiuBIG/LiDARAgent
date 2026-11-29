@@ -22,6 +22,24 @@ SEGMENTATION_TOOLS = DEEP_SEGMENTATION_TOOLS | {WATERSHED_TOOL, PYCROWN_TOOL, AU
 FOREST_PARAMETER_TOOLS = frozenset(
     {"extract_tree_height", "extract_tree_crown", "extract_forest_dbh"}
 )
+FOREST_STRUCTURE_TOOLS = frozenset({
+    "extract_gap_fraction",
+    "extract_top_rugosity",
+    "extract_rumple_index",
+    "extract_gini_coeff",
+    "extract_lai",
+    "extract_fhd",
+    "compute_3d_fill_index",
+})
+PREPROCESSING_TOOLS = frozenset({
+    "normalize_point_cloud",
+    "extract_ground_points",
+    "statistical_filter",
+    "radius_filter",
+    "clip_by_bounds",
+    "convert_point_cloud_format",
+    "voxel_downsample",
+})
 RASTER_PRODUCT_TOOLS = frozenset({"generate_dsm", "generate_dtm", "generate_chm"})
 
 # TOOL_TRIGGERS = {
@@ -64,6 +82,7 @@ class MCPService:
     def __init__(self):
         self.sessions: List[ClientSession] = []
         self.exit_stack = AsyncExitStack()
+        self._server_tasks: List[tuple[asyncio.Event, asyncio.Task]] = []
         self.all_tools: Dict[str, Dict[str, Any]] = {}
 
     async def connect_to_server(self, server_script_path: str):
@@ -82,13 +101,34 @@ class MCPService:
             },
         )
 
-        async with AsyncExitStack() as connection:
-            stdio, write = await connection.enter_async_context(stdio_client(server_params))
-            session = await connection.enter_async_context(ClientSession(stdio, write))
-            await session.initialize()
-            response = await session.list_tools()
-            self.exit_stack.push_async_callback(connection.pop_all().aclose)
-        for tool in response.tools:
+        ready = asyncio.Event()
+        stop = asyncio.Event()
+        holder: Dict[str, Any] = {}
+
+        async def _server_runner():
+            try:
+                async with stdio_client(server_params) as (stdio, write):
+                    async with ClientSession(stdio, write) as session:
+                        await session.initialize()
+                        response = await session.list_tools()
+                        holder["session"] = session
+                        holder["tools"] = response.tools
+                        ready.set()
+                        await stop.wait()
+            except BaseException as exc:
+                holder["error"] = exc
+                ready.set()
+
+        task = asyncio.create_task(_server_runner())
+        await ready.wait()
+        if "error" in holder:
+            stop.set()
+            await asyncio.gather(task, return_exceptions=True)
+            raise holder["error"]
+
+        session = holder["session"]
+        self._server_tasks.append((stop, task))
+        for tool in holder["tools"]:
             self.all_tools[tool.name] = {
                 "session": session,
                 "description": tool.description,
@@ -98,7 +138,7 @@ class MCPService:
 
         self.sessions.append(session)
 
-    async def connect_all_tools(self):
+    async def connect_all_tools(self, max_concurrency: int = 4):
         scripts = (
             "ForestParams/1.TreeHight.py", "ForestParams/2.TreeCrown.py", "ForestParams/3.DHB.py",
             "ForestParams/4.GapFraction.py", "ForestParams/5.TopRugosity.py",
@@ -111,11 +151,16 @@ class MCPService:
             "Segmentation/pycrown_segmentation.py", "Segmentation/segmentanytree_segmentation.py",
             "Segmentation/treelearn_segmentation.py", "Segmentation/auto_segmentation.py",
         )
-        for script in scripts:
-            try:
-                await self.connect_to_server(str(settings.MCP_TOOLS_DIR / script))
-            except Exception as exc:
-                print(f"⚠️ MCP 工具未加载 {script}: {exc}")
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+        async def _mount_one(script: str):
+            async with sem:
+                try:
+                    await self.connect_to_server(str(settings.MCP_TOOLS_DIR / script))
+                except Exception as exc:
+                    print(f"⚠️ MCP 工具未加载 {script}: {exc}")
+
+        await asyncio.gather(*(_mount_one(script) for script in scripts))
         print(f"📦 共加载 {len(self.all_tools)} 个工具")
 
     def detect_tool_call(self, text: str) -> Optional[Dict[str, Any]]:
@@ -648,35 +693,22 @@ class MCPService:
         # elif tool_name == "compute_diversity_index" and "file_path" in args:
         #     args.setdefault("output_path", "./")
 
-        if (
-            tool_name
-            in ["extract_filling_index", "extract_lai", "extract_top_rugosity", "extract_rumple_index", "extract_fhd"]
-            and "file_path" in args
-        ):
-            args.setdefault("output_path", "./")
-
-        elif tool_name in RASTER_PRODUCT_TOOLS and "file_path" in args:
+        if tool_name in (FOREST_STRUCTURE_TOOLS | PREPROCESSING_TOOLS | RASTER_PRODUCT_TOOLS) and "file_path" in args:
             args["output_path"] = str(settings.RESULTS_DIR / uuid4().hex)
+            if tool_name == "convert_point_cloud_format":
+                args["input_path"] = args.pop("file_path")
 
         elif tool_name == "extract_individual_trees" and "file_path" in args:
-            args.setdefault("output_path", "./")
-
-        elif (
-            tool_name
-            in [
-                "normalize_point_cloud",
-                "extract_ground_points",
-                "statistical_filter",
-                "radius_filter",
-                "voxel_downsample",
-            ]
-            and "file_path" in args
-        ):
-            args.setdefault("output_path", "./")
+            args["output_path"] = str(settings.RESULTS_DIR / uuid4().hex)
 
         return args
 
     async def cleanup(self):
+        for stop, _ in self._server_tasks:
+            stop.set()
+        if self._server_tasks:
+            await asyncio.gather(*(task for _, task in self._server_tasks), return_exceptions=True)
+            self._server_tasks.clear()
         await self.exit_stack.aclose()
 
 

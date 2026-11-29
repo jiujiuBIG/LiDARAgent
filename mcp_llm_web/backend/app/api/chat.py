@@ -14,7 +14,9 @@ from app.services.mcp_service import (
     AUTO_SEGMENTATION_TOOL,
     DEEP_SEGMENTATION_TOOLS,
     FOREST_PARAMETER_TOOLS,
+    FOREST_STRUCTURE_TOOLS,
     NORMALS_TOOL,
+    PREPROCESSING_TOOLS,
     PYCROWN_TOOL,
     RASTER_PRODUCT_TOOLS,
     SEGMENTATION_TOOLS,
@@ -79,6 +81,8 @@ def downloadable_tool_result(
         PYCROWN_TOOL: (".zip", ".tif", ".gpkg", ".las"),
         **{name: (".zip",) for name in DEEP_SEGMENTATION_TOOLS | {AUTO_SEGMENTATION_TOOL}},
         **{name: (".csv",) for name in FOREST_PARAMETER_TOOLS},
+        **{name: (".csv", ".tif") for name in FOREST_STRUCTURE_TOOLS},
+        **{name: (".las", ".laz", ".ply", ".txt", ".xyz") for name in PREPROCESSING_TOOLS},
         **{name: (".tif",) for name in RASTER_PRODUCT_TOOLS},
     }
     for entry in tool_results:
@@ -291,7 +295,12 @@ async def send_message(request: ChatRequest, http_request: Request):
 
     downloadable_tool_used = any(
         entry.get("tool") in (
-            {NORMALS_TOOL} | SEGMENTATION_TOOLS | FOREST_PARAMETER_TOOLS | RASTER_PRODUCT_TOOLS
+            {NORMALS_TOOL}
+            | SEGMENTATION_TOOLS
+            | FOREST_PARAMETER_TOOLS
+            | FOREST_STRUCTURE_TOOLS
+            | PREPROCESSING_TOOLS
+            | RASTER_PRODUCT_TOOLS
         )
         for entry in result.get("tool_results", [])
     )

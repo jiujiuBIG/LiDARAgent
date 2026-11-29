@@ -169,7 +169,7 @@ def label_traced_instances(
 def _sample_crown_ids(xy, crown_ids, transform):
     inverse = ~transform
     x, y = xy.T
-    col, row = inverse * (x, y)
+    col, row = inverse @ (x, y)
     col, row = np.floor(col).astype(np.int64), np.floor(row).astype(np.int64)
     rows, cols = crown_ids.shape
     inside = (row >= 0) & (row < rows) & (col >= 0) & (col < cols)
@@ -216,7 +216,7 @@ def select_separated_crown_tops(stem_positions, traced_tops, crown_ids, chm, tra
                 & (np.abs(all_tops[:, 2] - cap[2]) <= vertical_tol)
             ):
                 continue
-            col, row = np.floor(inverse * tuple(cap[:2])).astype(int)
+            col, row = np.floor(inverse @ tuple(cap[:2])).astype(int)
             if not (0 <= row < chm.shape[0] and 0 <= col < chm.shape[1]):
                 continue
             target_crown = int(crown_ids[row, col])
@@ -386,7 +386,7 @@ def recover_occluded_instances(cloud, labels, crown_ids, transform, chm, stems, 
         parent = int(stem_crowns[stem_id])
         if parent not in treetops or not 10.0 <= height <= treetops[parent][2] - 3.0:
             continue
-        col, row = np.floor(inverse * (x, y)).astype(int)
+        col, row = np.floor(inverse @ (x, y)).astype(int)
         if not (0 <= row < chm.shape[0] and 0 <= col < chm.shape[1]):
             continue
         if crown_ids[row, col] != parent or chm[row, col] < height + 3.0:

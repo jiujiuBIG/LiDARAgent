@@ -1083,7 +1083,7 @@ def find_candidates(grid, surface, settings):
                     extra = []
                     supplement_heights = grid._cache.setdefault('supplement_heights', {})
                     for x, y, height in added_pts:
-                        col_f, row_f = ~grid.transform * (x, y)
+                        col_f, row_f = (~grid.transform) @ (x, y)
                         r, c = int(np.floor(row_f)), int(np.floor(col_f))
                         if (
                             0 <= r < nrows and 0 <= c < ncols
@@ -1205,7 +1205,7 @@ def segment(grid, settings):
     additions = []
     inverse = ~grid.transform
     for x, y, height in tops:
-        col, row = inverse * (x, y)
+        col, row = inverse @ (x, y)
         cell = (int(row), int(col))
         if cell not in occupied and height >= settings.min_final_tree_m and provisional.surface[cell] >= settings.min_final_tree_m:
             additions.append(((row, col), height))
@@ -1232,7 +1232,7 @@ def world_points(transform, centres):
     if not len(centres):
         return np.empty((0, 2), dtype=np.float64)
     rows, cols = centres.T
-    return np.column_stack(transform * (cols, rows))
+    return np.column_stack(transform @ (cols, rows))
 
 
 TOP_FIELDS = (

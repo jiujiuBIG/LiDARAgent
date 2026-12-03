@@ -7,6 +7,7 @@ from app.services.llm_service import llm_service, split_thinking_content, uses_d
 from pydantic import BaseModel
 from app.services.mcp_service import (
     AUTO_SEGMENTATION_TOOL,
+    NORMALIZE_TOOL,
     NORMALS_TOOL,
     POINT_CLOUD_TOOLS,
     PYCROWN_TOOL,
@@ -360,7 +361,7 @@ class AgentService:
                     tool_name, message, file_context, tool_call_info.get("arguments"),
                     pending_large_cloud_confirmation,
                 )
-            elif tool_name == NORMALS_TOOL or tool_name in RASTER_PRODUCT_TOOLS | POINT_CLOUD_TOOLS:
+            elif tool_name in {NORMALS_TOOL, NORMALIZE_TOOL} or tool_name in RASTER_PRODUCT_TOOLS | POINT_CLOUD_TOOLS:
                 tool_result = await mcp_service.call_tool(
                     tool_name, message, file_context, arguments=tool_call_info.get("arguments")
                 )

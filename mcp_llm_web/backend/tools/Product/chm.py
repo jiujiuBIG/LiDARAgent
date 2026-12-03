@@ -1,5 +1,12 @@
+import sys
+from pathlib import Path
+
 import numpy as np
 from mcp.server.fastmcp import FastMCP
+
+if not __package__:
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
 from tools.Preprocessing.ground import filter_ground_indices as _run_csf_in_subprocess
 from tools.Product.raster_grid import load_raster_source, save_raster_product, surface_grid, terrain_grid
 

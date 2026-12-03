@@ -189,3 +189,55 @@ def test_mcp_service_parse_segmentanytree_args(tmp_path: Path):
         svc.parse_segmentanytree_args([{"file_path": str(las_file)}], {"min_instance_points": -1})
     with pytest.raises(ValueError):
         svc.parse_segmentanytree_args([{"file_path": str(las_file)}], {"voxel_dedup_m": -0.1})
+
+
+def test_segmentanytree_case_insensitive_las_contract(tmp_path: Path):
+    xyz = np.column_stack([
+        np.linspace(500000.0, 500005.0, 12),
+        np.linspace(6000000.0, 6000005.0, 12),
+        np.linspace(100.0, 110.0, 12),
+    ])
+
+    # 1. Mixed-case float64 HAG must be preserved without adding a duplicate dimension
+    src = tmp_path / "upper_hag.las"
+    header = laspy.LasHeader(point_format=6, version="1.4")
+    header.scales = np.array([0.001, 0.001, 0.001])
+    header.offsets = np.array([500000.0, 6000000.0, 100.0])
+    las = laspy.LasData(header)
+    las.x, las.y, las.z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    las.classification = np.full(12, 5, dtype=np.uint8)
+    las.add_extra_dim(laspy.ExtraBytesParams(name="LIDARAGENT_HAG", type="f8"))
+    expected_hag = np.linspace(1.0, 12.0, 12, dtype=np.float64)
+    las["LIDARAGENT_HAG"] = expected_hag
+    las.write(src)
+
+    staged_las = tmp_path / "staged.las"
+    inverse, _ = sat_mod._stage_point_cloud(src, staged_las)
+    staged = laspy.read(staged_las)
+    staged.add_extra_dim(laspy.ExtraBytesParams(name="PredInstance", type="i4"))
+    staged.add_extra_dim(laspy.ExtraBytesParams(name="PredSemantic", type="u1"))
+    staged["PredInstance"] = np.ones(len(staged.points), dtype=np.int32)
+    staged["PredSemantic"] = np.ones(len(staged.points), dtype=np.uint8)
+    sat_out = tmp_path / "sat_out.las"
+    staged.write(sat_out)
+
+    out_las = tmp_path / "out.las"
+    stats = sat_mod._remap_and_export(src, sat_out, inverse, len(staged.points), out_las, tmp_path / "trees.csv")
+    assert stats["hag_method"] == "existing_field"
+    exported = laspy.read(out_las)
+    assert sum(name.lower() == "lidaragent_hag" for name in exported.point_format.dimension_names) == 1
+    np.testing.assert_array_equal(np.asarray(exported["LIDARAGENT_HAG"]), expected_hag)
+
+    # 2. Already segmented input (mixed case) must be rejected before staging
+    with pytest.raises(ValueError, match="实例编号"):
+        sat_mod._stage_point_cloud(out_las, tmp_path / "staged2.las")
+
+    # 3. Non-float64 lidaragent_hag must be rejected before staging
+    bad_hag = tmp_path / "f32_hag.las"
+    las_bad = laspy.LasData(header)
+    las_bad.x, las_bad.y, las_bad.z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    las_bad.add_extra_dim(laspy.ExtraBytesParams(name="LiDARAgent_HAG", type="f4"))
+    las_bad["LiDARAgent_HAG"] = np.ones(12, dtype=np.float32)
+    las_bad.write(bad_hag)
+    with pytest.raises(ValueError, match="float64"):
+        sat_mod._stage_point_cloud(bad_hag, tmp_path / "staged3.las")

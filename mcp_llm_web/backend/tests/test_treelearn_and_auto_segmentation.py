@@ -402,3 +402,52 @@ def test_auto_segmentation_mcp_stdio_does_not_deadlock_on_dispatch(tmp_path: Pat
             proc.kill()
 
 
+def test_treelearn_case_insensitive_las_contract(tmp_path: Path):
+    xyz = np.column_stack([
+        np.linspace(500000.0, 500005.0, 12),
+        np.linspace(6000000.0, 6000005.0, 12),
+        np.linspace(100.0, 110.0, 12),
+    ])
+
+    # 1. Mixed-case float64 HAG must be preserved without adding a duplicate dimension
+    src = tmp_path / "upper_hag.las"
+    header = laspy.LasHeader(point_format=6, version="1.4")
+    header.scales = np.array([0.001, 0.001, 0.001])
+    header.offsets = np.array([500000.0, 6000000.0, 100.0])
+    las = laspy.LasData(header)
+    las.x, las.y, las.z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    las.classification = np.full(12, 5, dtype=np.uint8)
+    las.add_extra_dim(laspy.ExtraBytesParams(name="LIDARAGENT_HAG", type="f8"))
+    expected_hag = np.linspace(1.0, 12.0, 12, dtype=np.float64)
+    las["LIDARAGENT_HAG"] = expected_hag
+    las.write(src)
+
+    staged_las = tmp_path / "staged.las"
+    inverse, _ = tl_mod._stage_point_cloud(src, staged_las)
+    staged = laspy.read(staged_las)
+    staged_xyz = np.column_stack((np.asarray(staged.x), np.asarray(staged.y), np.asarray(staged.z)))
+    npz_path = tmp_path / "pred.npz"
+    np.savez_compressed(npz_path, points=staged_xyz, labels=np.ones(len(staged_xyz), dtype=np.int32))
+
+    out_las = tmp_path / "out.las"
+    stats = tl_mod._remap_and_export(src, staged_las, npz_path, inverse, out_las, tmp_path / "trees.csv")
+    assert stats["hag_method"] == "existing_field"
+    exported = laspy.read(out_las)
+    assert sum(name.lower() == "lidaragent_hag" for name in exported.point_format.dimension_names) == 1
+    np.testing.assert_array_equal(np.asarray(exported["LIDARAGENT_HAG"]), expected_hag)
+
+    # 2. Already segmented input (mixed case) must be rejected before staging
+    with pytest.raises(ValueError, match="实例编号"):
+        tl_mod._stage_point_cloud(out_las, tmp_path / "staged2.las")
+
+    # 3. Non-float64 lidaragent_hag must be rejected before staging
+    bad_hag = tmp_path / "f32_hag.las"
+    las_bad = laspy.LasData(header)
+    las_bad.x, las_bad.y, las_bad.z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
+    las_bad.add_extra_dim(laspy.ExtraBytesParams(name="LiDARAgent_HAG", type="f4"))
+    las_bad["LiDARAgent_HAG"] = np.ones(12, dtype=np.float32)
+    las_bad.write(bad_hag)
+    with pytest.raises(ValueError, match="float64"):
+        tl_mod._stage_point_cloud(bad_hag, tmp_path / "staged3.las")
+
+

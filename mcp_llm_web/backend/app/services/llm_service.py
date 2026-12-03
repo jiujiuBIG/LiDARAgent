@@ -1,7 +1,7 @@
 from openai import AsyncOpenAI
 from app.core.config import settings
 from app.services.mcp_service import (
-    AUTO_SEGMENTATION_TOOL, DEEP_SEGMENTATION_TOOLS, NORMALS_TOOL, POINT_CLOUD_TOOLS, PYCROWN_TOOL,
+    AUTO_SEGMENTATION_TOOL, DEEP_SEGMENTATION_TOOLS, NORMALIZE_TOOL, NORMALS_TOOL, POINT_CLOUD_TOOLS, PYCROWN_TOOL,
     RASTER_PRODUCT_TOOLS, SEGMENTATION_TOOLS, SINGLE_TREE_TOOLS, WATERSHED_TOOL,
 )
 from typing import AsyncIterator, Dict, Any, Optional, List
@@ -245,6 +245,12 @@ class LLMService:
                 "Pass the requested tree_ids, ft_threshold and coordinate_unit when applicable. "
                 "Use coordinate_unit=m for known metric local coordinates when the user or context states the unit."
             )
+        if NORMALIZE_TOOL in tool_names:
+            point_cloud_instructions += (
+                " For height normalization use normalize_point_cloud; set preserve_z=true when the user asks "
+                "to retain original Z elevation and write or reuse lidaragent_hag, and include cloth_resolution "
+                "only when explicitly stated."
+            )
         router_messages = [
             {
                 "role": "system",
@@ -298,7 +304,7 @@ class LLMService:
                 "tool_name": tool_name,
                 "reason": data.get("reason", ""),
             }
-            if tool_name == NORMALS_TOOL or tool_name in SEGMENTATION_TOOLS | RASTER_PRODUCT_TOOLS | POINT_CLOUD_TOOLS:
+            if tool_name in {NORMALS_TOOL, NORMALIZE_TOOL} or tool_name in SEGMENTATION_TOOLS | RASTER_PRODUCT_TOOLS | POINT_CLOUD_TOOLS:
                 arguments = data.get("arguments")
                 if isinstance(arguments, dict):
                     arguments = {

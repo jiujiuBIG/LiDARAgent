@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -13,6 +14,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import laspy
 import numpy as np
 from mcp.server.fastmcp import FastMCP
+
+if not __package__:
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
 
 from tools.Segmentation.point_instances import (
     TREE_INSTANCE_DIMENSION,

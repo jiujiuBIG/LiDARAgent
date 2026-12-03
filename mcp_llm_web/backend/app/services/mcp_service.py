@@ -12,6 +12,7 @@ from mcp.client.stdio import stdio_client
 from app.core.config import settings
 
 NORMALS_TOOL = "estimate_point_cloud_normals"
+NORMALIZE_TOOL = "normalize_point_cloud"
 WATERSHED_TOOL = "segment_trees_watershed"
 PYCROWN_TOOL = "segment_trees_pycrown"
 SEGMENTANYTREE_TOOL = "segment_trees_segmentanytree"
@@ -237,6 +238,8 @@ class MCPService:
                 args = self.parse_auto_segmentation_args(file_context, arguments)
             elif tool_name in RASTER_PRODUCT_TOOLS:
                 args = self.parse_raster_product_args(tool_name, file_context, arguments)
+            elif tool_name == NORMALIZE_TOOL:
+                args = self.parse_normalize_args(query, input_schema, file_context, arguments)
             elif tool_name in POINT_CLOUD_TOOLS:
                 args = self.parse_point_cloud_tool_args(file_context, arguments, input_schema)
             else:
@@ -673,6 +676,27 @@ class MCPService:
                     raise ValueError("布料分辨率 cloth_resolution 必须为有限的正数（米）。")
                 tool_arguments["cloth_resolution"] = float(cloth_resolution)
 
+        return tool_arguments
+
+    def parse_normalize_args(
+        self,
+        query: str,
+        input_schema: Dict,
+        file_context: Optional[list],
+        arguments: Optional[dict],
+    ) -> dict:
+        tool_arguments = self.parse_tool_args(NORMALIZE_TOOL, query, input_schema, file_context)
+        arguments = arguments if isinstance(arguments, dict) else {}
+        preserve_z = arguments.get("preserve_z")
+        if preserve_z is not None:
+            if not isinstance(preserve_z, bool):
+                raise ValueError("preserve_z 必须为布尔值。")
+            tool_arguments["preserve_z"] = preserve_z
+        cloth_resolution = arguments.get("cloth_resolution")
+        if cloth_resolution is not None:
+            if type(cloth_resolution) not in (int, float) or not 0 < cloth_resolution <= float_info.max:
+                raise ValueError("布料分辨率 cloth_resolution 必须为有限的正数（米）。")
+            tool_arguments["cloth_resolution"] = float(cloth_resolution)
         return tool_arguments
 
     def parse_point_cloud_tool_args(

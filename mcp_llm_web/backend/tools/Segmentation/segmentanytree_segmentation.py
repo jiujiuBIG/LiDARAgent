@@ -111,6 +111,12 @@ def _stage_point_cloud(
     n_orig = len(cloud.points)
     if n_orig == 0:
         raise ValueError("输入点云为空，无法执行 SegmentAnyTree 分割。")
+    existing_by_lower = {name.lower(): name for name in cloud.point_format.dimension_names}
+    if TREE_INSTANCE_DIMENSION in existing_by_lower:
+        raise ValueError("输入已包含 LiDARAgent 实例编号。请使用未分割的点云重新分割。")
+    existing_height = existing_by_lower.get(HEIGHT_DIMENSION)
+    if existing_height is not None and cloud.point_format.dimension_by_name(existing_height).dtype != np.dtype("float64"):
+        raise ValueError("已有 lidaragent_hag 字段须为 float64 类型的米制离地高度。")
 
     x = np.asarray(cloud.x, dtype=np.float64)
     y = np.asarray(cloud.y, dtype=np.float64)
@@ -230,11 +236,21 @@ def _remap_and_export(
     pred_inst_orig = pred_inst_staged[inverse].astype(np.int32)
     pred_sem_orig = pred_sem_staged[inverse].astype(np.uint8)
 
-    # Read original cloud, compute true HAG, and zero out ground / non-finite points
+    # Read original cloud, validate canonical LAS contract, compute or reuse HAG, and zero out ground / non-finite points
     orig_cloud = laspy.read(source_path)
-    hag, hag_method = compute_height_above_ground(orig_cloud)
+    existing_by_lower = {name.lower(): name for name in orig_cloud.point_format.dimension_names}
+    if TREE_INSTANCE_DIMENSION in existing_by_lower:
+        raise ValueError("输入已包含 LiDARAgent 实例编号。请使用未分割的点云重新分割。")
+    existing_height = existing_by_lower.get(HEIGHT_DIMENSION)
+    if existing_height is not None:
+        hag = np.asarray(orig_cloud[existing_height])
+        if hag.dtype != np.dtype("float64"):
+            raise ValueError("已有 lidaragent_hag 字段须为 float64 类型的米制离地高度。")
+        hag_method = "existing_field"
+    else:
+        hag, hag_method = compute_height_above_ground(orig_cloud)
     invalid_mask = ~np.isfinite(hag)
-    if "classification" in orig_cloud.point_format.dimension_names:
+    if "classification" in existing_by_lower:
         invalid_mask |= np.asarray(orig_cloud.classification) == 2
     pred_inst_orig[invalid_mask] = 0
 
@@ -249,28 +265,26 @@ def _remap_and_export(
         clean_tree_id[keep_mask] = (np.searchsorted(kept_ids, pred_inst_orig[keep_mask]) + 1).astype(np.int32)
 
     # Write output LAS preserving original coordinates, header, CRS, and any existing ground-truth treeID
-    existing_dims = set(orig_cloud.point_format.dimension_names)
-    existing_lower = {name.lower() for name in existing_dims}
-    dims_to_write: list[tuple[str, str]] = [
-        (TREE_INSTANCE_DIMENSION, "i4"),
-        (HEIGHT_DIMENSION, "f8"),
-        ("PredInstance", "i4"),
-        ("PredSemantic", "u1"),
+    pred_inst_dim = existing_by_lower.get("predinstance", "PredInstance")
+    pred_sem_dim = existing_by_lower.get("predsemantic", "PredSemantic")
+    extra_params: list[laspy.ExtraBytesParams] = [
+        laspy.ExtraBytesParams(name=TREE_INSTANCE_DIMENSION, type="i4"),
     ]
-    write_compat_treeid = "treeid" not in existing_lower
+    if existing_height is None:
+        extra_params.append(laspy.ExtraBytesParams(name=HEIGHT_DIMENSION, type="f8"))
+    if "predinstance" not in existing_by_lower:
+        extra_params.append(laspy.ExtraBytesParams(name=pred_inst_dim, type="i4"))
+    if "predsemantic" not in existing_by_lower:
+        extra_params.append(laspy.ExtraBytesParams(name=pred_sem_dim, type="u1"))
+    write_compat_treeid = "treeid" not in existing_by_lower
     if write_compat_treeid:
-        dims_to_write.append(("treeID", "i4"))
-    extra_params = [
-        laspy.ExtraBytesParams(name=dim_name, type=dim_type)
-        for dim_name, dim_type in dims_to_write
-        if dim_name not in existing_dims
-    ]
-    if extra_params:
-        orig_cloud.add_extra_dims(extra_params)
+        extra_params.append(laspy.ExtraBytesParams(name="treeID", type="i4"))
+    orig_cloud.add_extra_dims(extra_params)
     orig_cloud[TREE_INSTANCE_DIMENSION] = clean_tree_id
-    orig_cloud[HEIGHT_DIMENSION] = hag
-    orig_cloud["PredInstance"] = clean_tree_id
-    orig_cloud["PredSemantic"] = pred_sem_orig
+    if existing_height is None:
+        orig_cloud[HEIGHT_DIMENSION] = hag
+    orig_cloud[pred_inst_dim] = clean_tree_id
+    orig_cloud[pred_sem_dim] = pred_sem_orig
     if write_compat_treeid:
         orig_cloud["treeID"] = clean_tree_id
     orig_cloud.write(out_las_path)

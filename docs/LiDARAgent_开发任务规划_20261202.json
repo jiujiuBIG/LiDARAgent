@@ -3,7 +3,7 @@
   "plan_id": "lidaragent-phase2-20261202",
   "version": "1.0.0",
   "created_at": "2026-12-02",
-  "status": "ready",
+  "status": "completed",
   "references": {
     "meeting_minutes": "docs/LiDARAgent_会议纪要_20261201.md",
     "delivery_report": "docs/LiDARAgent_本阶段交付与复测_20261202.md",
@@ -102,8 +102,7 @@
         "run.json"
       ],
       "mesh_formats_supported": [
-        ".ply",
-        ".obj"
+        ".ply"
       ],
       "cylinders_csv_columns": [
         "tree_id",
@@ -144,21 +143,24 @@
       "topic": "LeWoS 与 QSM Python 开源实现指定",
       "question": "团队是否已指定会议中提到的具体 Python 开源仓库/版本，还是按候选列表验证后选定？",
       "recommended_default": "优先调研验证 dwang520/LeWoS-py 与 Landscape-CV/PyTLidar（备选 wischmcj/pyQSM 或纯 Python/SciPy 移植）",
-      "status": "pending_confirmation"
+      "resolution": "已按候选列表验证选定 dwang520/LeWoS-py 0.1.0（commit 62adda95）与 Landscape-CV/PyTLidar 1.1.2（独立 Python 3.10 进程隔离），备选 pyQSM 0.1.0 因上游导入缺陷未采用，详见 docs/LiDARAgent_LeWoS_QSM_选型记录.md。",
+      "status": "resolved"
     },
     {
       "id": "DEC-2",
       "topic": "真实单木 TLS/ULS 测试样本位置",
       "question": "是否有指定的含枝叶单木与纯木质单木样本路径用于 M1/M2 试跑？",
       "recommended_default": "若未指定，从 experiments/.demo_data 中筛选高质量分割单木并补充标注记录",
-      "status": "pending_confirmation"
+      "resolution": "已采用 FOR-instance CULS plot 3 及 Zenodo 6831378 的香樟含枝叶单木、AcePse T049 纯木质单木与补充含枝叶单木 1_avec_feuilles，全部登记于 experiments/.demo_data/phase2_samples/manifest.json。",
+      "status": "resolved"
     },
     {
       "id": "DEC-3",
       "topic": "3C 长任务全阶段自动续跑排期",
       "question": "本轮是否严格聚焦会议纪要 M0-M5，将合并/参数批次/打包断点自动恢复保留为单独排期？",
       "recommended_default": "本轮聚焦 M0-M5，断点自动恢复单独排期",
-      "status": "pending_confirmation"
+      "resolution": "本轮聚焦并已完成 M0-M5；3C 全阶段自动续跑、亿点连续压测与现场冠宽真值评估保留至独立排期。",
+      "status": "resolved"
     }
   ],
   "milestones": [

@@ -1,12 +1,24 @@
 from openai import AsyncOpenAI
 from app.core.config import settings
 from app.services.mcp_service import (
-    AUTO_SEGMENTATION_TOOL, DEEP_SEGMENTATION_TOOLS, NORMALS_TOOL, PYCROWN_TOOL,
-    RASTER_PRODUCT_TOOLS, SEGMENTATION_TOOLS, WATERSHED_TOOL,
+    AUTO_SEGMENTATION_TOOL, DEEP_SEGMENTATION_TOOLS, NORMALS_TOOL, POINT_CLOUD_TOOLS, PYCROWN_TOOL,
+    RASTER_PRODUCT_TOOLS, SEGMENTATION_TOOLS, SINGLE_TREE_TOOLS, WATERSHED_TOOL,
 )
 from typing import AsyncIterator, Dict, Any, Optional, List
 import json
 import re
+from urllib.parse import urlsplit
+
+DEEPSEEK_API_HOST = "api.deepseek.com"
+
+
+def uses_deepseek_api() -> bool:
+    mode = settings.LLM_TOOL_CALL_MODE
+    if mode == "auto":
+        return urlsplit(settings.LLM_BASE_URL).hostname == DEEPSEEK_API_HOST
+    if mode in {"deepseek", "forestmind"}:
+        return mode == "deepseek"
+    raise ValueError("LLM_TOOL_CALL_MODE must be auto, deepseek, or forestmind")
 
 
 def split_thinking_content(text: Optional[str]) -> tuple[str, str]:
@@ -50,9 +62,20 @@ def split_thinking_content(text: Optional[str]) -> tuple[str, str]:
 class LLMService:
     def __init__(self):
         self.client = AsyncOpenAI(
-            api_key=settings.LLM_API_KEY, base_url=settings.LLM_BASE_URL
+            api_key=settings.LLM_API_KEY, base_url=settings.LLM_BASE_URL,
+            default_headers={"Accept-Encoding": "identity"} if uses_deepseek_api() else None,
         )
         self.model = settings.LLM_MODEL
+
+    async def deepseek_tool_turn(self, messages, tools):
+        extra_body = None
+        if self.client.base_url.host == DEEPSEEK_API_HOST:
+            extra_body = {"thinking": {"type": "disabled"}}
+        response = await self.client.chat.completions.create(
+            model=self.model, messages=messages, tools=tools,
+            extra_body=extra_body,
+        )
+        return response.choices[0].message
 
     async def chat(
         self,
@@ -203,6 +226,25 @@ class LLMService:
                 " For explicit TreeLearn or SegmentAnyTree requests, select the corresponding tool and "
                 "include arguments explicitly stated by the user and listed in its inputSchema."
             )
+        point_cloud_instructions = ""
+        if POINT_CLOUD_TOOLS & tool_names:
+            point_cloud_instructions = (
+                " For file-wide LAS/LAZ counts, bounds or attribute summaries use inspect_point_cloud. "
+                "For a point count, density or elevation grid use grid_point_cloud_statistics and include "
+                "statistic plus any user-specified resolution in metres. For selection by an existing LAS "
+                "attribute use extract_point_cloud_by_attribute, for example classification with values [2] "
+                "for existing class-2 points (ground classification itself uses extract_ground_points). "
+                "Pass attribute plus the requested values, bounds or return_mode as arguments. "
+                "Use z for absolute elevation and resolve no file paths yourself."
+            )
+        if SINGLE_TREE_TOOLS & tool_names:
+            point_cloud_instructions += (
+                " For leaf–wood classification of a selected single-tree cloud use classify_leaf_wood_lewos. "
+                "For a QSM of an existing leaf–wood result or a confirmed wood-only cloud use build_tree_qsm. "
+                "Set wood_only=true only when the user confirms the cloud contains wood points only. "
+                "Pass the requested tree_ids, ft_threshold and coordinate_unit when applicable. "
+                "Use coordinate_unit=m for known metric local coordinates when the user or context states the unit."
+            )
         router_messages = [
             {
                 "role": "system",
@@ -215,6 +257,7 @@ class LLMService:
                     + watershed_instructions
                     + pycrown_instructions
                     + segmentation_instructions
+                    + point_cloud_instructions
                 ),
             },
             {
@@ -255,7 +298,7 @@ class LLMService:
                 "tool_name": tool_name,
                 "reason": data.get("reason", ""),
             }
-            if tool_name == NORMALS_TOOL or tool_name in SEGMENTATION_TOOLS | RASTER_PRODUCT_TOOLS:
+            if tool_name == NORMALS_TOOL or tool_name in SEGMENTATION_TOOLS | RASTER_PRODUCT_TOOLS | POINT_CLOUD_TOOLS:
                 arguments = data.get("arguments")
                 if isinstance(arguments, dict):
                     arguments = {

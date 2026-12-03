@@ -9,6 +9,10 @@ from scipy.spatial import cKDTree
 
 TREE_INSTANCE_DIMENSION = "lidaragent_tree_id"
 HEIGHT_DIMENSION = "lidaragent_hag"
+WOOD_LEAF_DIMENSION = "lidaragent_wood_leaf"
+WOOD_LEAF_UNCLASSIFIED = 0
+WOOD_LEAF_WOOD = 1
+WOOD_LEAF_LEAF = 2
 HEIGHT_ABOVE_GROUND_FIELDS = (HEIGHT_DIMENSION, "height_above_ground", "heightaboveground")
 BREAST_HEIGHT_MIN = 1.2
 BREAST_HEIGHT_MAX = 1.4
@@ -27,6 +31,30 @@ def las_height_above_ground(las) -> np.ndarray | None:
         if name in dimensions:
             return np.asarray(las[dimensions[name]], dtype=np.float64)
     return None
+
+
+def interpolate_ground_elevation(
+    xy: np.ndarray,
+    ground_xy: np.ndarray,
+    ground_z: np.ndarray,
+    *,
+    neighbors: int = 8,
+    distance_floor: float = 1e-4,
+    exact_distance: float | None = None,
+    workers: int = 1,
+) -> np.ndarray:
+    """Interpolate terrain elevations using the requested IDW convention."""
+    count = min(neighbors, len(ground_z))
+    distances, indices = cKDTree(ground_xy).query(xy, k=count, workers=workers)
+    if count == 1:
+        return ground_z[indices]
+    elevations = ground_z[indices]
+    weights = 1.0 / np.maximum(distances, distance_floor)
+    terrain = np.sum(weights * elevations, axis=1) / np.sum(weights, axis=1)
+    if exact_distance is not None:
+        exact = distances[:, 0] <= exact_distance
+        terrain[exact] = elevations[exact, 0]
+    return terrain
 
 
 def compute_height_above_ground(las, *, dtm_cell_m: float = 2.0) -> tuple[np.ndarray, str]:
@@ -64,13 +92,7 @@ def compute_height_above_ground(las, *, dtm_cell_m: float = 2.0) -> tuple[np.nda
     if n_ground >= 3:
         g_xy = np.column_stack((x[ground_mask], y[ground_mask]))
         g_z = z[ground_mask]
-        k = min(8, n_ground)
-        dists, idxs = cKDTree(g_xy).query(xy_all, k=k)
-        if k == 1:
-            z_ground = g_z[idxs]
-        else:
-            weights = 1.0 / np.maximum(dists, 1e-4)
-            z_ground = np.sum(weights * g_z[idxs], axis=1) / np.sum(weights, axis=1)
+        z_ground = interpolate_ground_elevation(xy_all, g_xy, g_z)
         hag[finite] = z_all - z_ground
         return hag, "ground_class_idw"
 
@@ -92,13 +114,7 @@ def compute_height_above_ground(las, *, dtm_cell_m: float = 2.0) -> tuple[np.nda
         cell_centers[idx_c] = min_xy + (sorted_ij[s] + 0.5) * float(dtm_cell_m)
         cell_z[idx_c] = float(np.percentile(sorted_z[s:e], 5))
 
-    k = min(4, len(cell_z))
-    dists, idxs = cKDTree(cell_centers).query(xy_all, k=k)
-    if k == 1:
-        z_ground = cell_z[idxs]
-    else:
-        weights = 1.0 / np.maximum(dists, 1e-4)
-        z_ground = np.sum(weights * cell_z[idxs], axis=1) / np.sum(weights, axis=1)
+    z_ground = interpolate_ground_elevation(xy_all, cell_centers, cell_z, neighbors=4)
     hag[finite] = z_all - z_ground
     return hag, "local_grid_dtm"
 
@@ -454,16 +470,22 @@ def write_instance_cloud(
     labels = np.asarray(labels, dtype=np.int32).copy()
     if heights.shape != (len(las.points),) or labels.shape != heights.shape:
         raise ValueError("单木编号和离地高度必须与源点云逐点对齐。")
-    existing = {name.lower() for name in las.point_format.dimension_names}
-    if existing.intersection((TREE_INSTANCE_DIMENSION, HEIGHT_DIMENSION)):
-        raise ValueError("输入已包含 LiDARAgent 编号或离地高度字段。请使用原始点云重新分割。")
+    existing_by_lower = {name.lower(): name for name in las.point_format.dimension_names}
+    if TREE_INSTANCE_DIMENSION in existing_by_lower:
+        raise ValueError("输入已包含 LiDARAgent 实例编号。请使用未分割的点云重新分割。")
+    new_dimensions = [laspy.ExtraBytesParams(name=TREE_INSTANCE_DIMENSION, type=np.int32)]
+    existing_height = existing_by_lower.get(HEIGHT_DIMENSION)
+    if existing_height is not None:
+        heights = np.asarray(las[existing_height])
+        if heights.dtype != np.dtype("float64"):
+            raise ValueError("已有 lidaragent_hag 字段须为 float64 类型的米制离地高度。")
+    else:
+        new_dimensions.append(laspy.ExtraBytesParams(name=HEIGHT_DIMENSION, type=np.float64))
     labels[(np.asarray(las.classification) == 2) | ~np.isfinite(heights)] = 0
-    las.add_extra_dims([
-        laspy.ExtraBytesParams(name=TREE_INSTANCE_DIMENSION, type=np.int32),
-        laspy.ExtraBytesParams(name=HEIGHT_DIMENSION, type=np.float64),
-    ])
+    las.add_extra_dims(new_dimensions)
     las[TREE_INSTANCE_DIMENSION] = labels
-    las[HEIGHT_DIMENSION] = heights
+    if existing_height is None:
+        las[HEIGHT_DIMENSION] = heights
     las.write(target)
     assigned = labels > 0
     slice_points = assigned & (heights >= BREAST_HEIGHT_MIN) & (heights <= BREAST_HEIGHT_MAX)

@@ -2,11 +2,13 @@ import json
 import re
 from pathlib import Path
 from typing import Dict, Any, Optional, List, AsyncIterator
-from app.services.llm_service import llm_service, split_thinking_content
+from app.services.deepseek_workflow import analyze_forest, run_deepseek_workflow
+from app.services.llm_service import llm_service, split_thinking_content, uses_deepseek_api
 from pydantic import BaseModel
 from app.services.mcp_service import (
     AUTO_SEGMENTATION_TOOL,
     NORMALS_TOOL,
+    POINT_CLOUD_TOOLS,
     PYCROWN_TOOL,
     RASTER_PRODUCT_TOOLS,
     SEGMENTATION_TOOLS,
@@ -31,6 +33,33 @@ def is_explicit_large_cloud_confirmation(message: str, llm_allow_flag: bool = Fa
     if not text or _LARGE_CLOUD_REJECT_RE.search(text):
         return False
     return bool(llm_allow_flag or _LARGE_CLOUD_CONFIRM_RE.search(text))
+
+
+def confirms_tiled_segmentation(message: str) -> bool:
+    return is_explicit_large_cloud_confirmation(message) and bool(
+        re.fullmatch(r"\s*(?:我\s*)?(?:确认|同意)\s*(?:(?:继续|使用|自动)\s*)*"
+                     r"(?:分块|切块)(?:\s*(?:并|后)?\s*(?:继续|执行|处理))?\s*[。.!！]?\s*", message)
+    )
+
+
+def resumes_tiled_segmentation(message: str, pending: dict) -> bool:
+    if pending.get("processing_mode") != "tiled":
+        return False
+    if pending.get("action") == "retry":
+        return bool(re.fullmatch(r"\s*(?:请\s*)?重试\s*(?:分块|切块)?\s*[。.!！]?\s*", message))
+    return confirms_tiled_segmentation(message)
+
+
+def _matching_pending_file(file_context, pending_path):
+    if not pending_path:
+        return None
+    try:
+        cloud = mcp_service.select_segmentation_inputs(file_context).get("point_cloud")
+        if cloud and Path(pending_path).resolve() == Path(cloud).resolve():
+            return cloud
+    except (ValueError, OSError):
+        pass
+    return None
 
 
 def _compact_history(history: Optional[List[Dict[str, str]]], limit: int = 4) -> List[Dict[str, str]]:
@@ -78,6 +107,11 @@ SYSTEM_PROMPT = """你是一个专业的林业生态分析助手，专注于森�
 - **voxel_downsample** - 体素下采样，降低点云密度以提高处理效率
 - **clip_by_bounds** - 边界裁剪，根据指定范围裁剪点云数据
 - **convert_point_cloud_format** - 格式转换，支持多种点云格式转换
+- **inspect_point_cloud** - 查看点数、坐标范围、分类和回波等点云概要，输出 JSON
+- **grid_point_cloud_statistics** - 生成点数、密度或 Z 值统计 GeoTIFF
+- **extract_point_cloud_by_attribute** - 按已有分类、绝对高程、强度、回波、GPS 时间或数值字段筛选点云
+- **classify_leaf_wood_lewos** - 对米制单木或指定树号分类枝叶，返回可下载且可续算的扩展 LAS
+- **build_tree_qsm** - 从已有枝叶结果自动筛选木质点，或对确认的纯木质单木直接拟合圆柱模型
 
 ### 森林参数提取工具（每个工具独立运行）
 - **extract_forest_dbh** - 需使用保留树干且带米制离地高度字段的单木点云，测量离地 1.2–1.4 米截面的胸径
@@ -213,6 +247,39 @@ def parse_tool_result_for_visualization(
 
 
 class AgentService:
+    async def _segment(
+        self, tool_name, message, file_context, arguments, pending_confirmation, *, skip_tiled_archive: bool = False
+    ):
+        tool_args = dict(arguments or {})
+        pending_confirmation = pending_confirmation or {}
+        matched = _matching_pending_file(file_context, pending_confirmation.get("file_path"))
+        tiled = pending_confirmation.get("processing_mode") == "tiled"
+        tiled_resume = bool(matched) and resumes_tiled_segmentation(message, pending_confirmation)
+        if tiled:
+            confirmed = tiled_resume and (
+                pending_confirmation.get("action") != "retry" or pending_confirmation.get("approved") is True
+            )
+        else:
+            confirmed = bool(matched) and is_explicit_large_cloud_confirmation(message, bool(tool_args.get("allow_large_cloud", False)))
+        if tool_name == AUTO_SEGMENTATION_TOOL and (confirmed or "allow_large_cloud" in tool_args):
+            tool_args["allow_large_cloud"] = confirmed
+        kwargs = {"arguments": tool_args}
+        if confirmed:
+            kwargs["large_cloud_confirmed"] = True
+        if tiled_resume:
+            kwargs["force_tiling"] = True
+        if skip_tiled_archive:
+            kwargs["skip_tiled_archive"] = True
+        result = await mcp_service.call_tool(tool_name, message, file_context, **kwargs)
+        pending = (result.get("data") or {}).get("pending_confirmation")
+        if pending and pending.get("processing_mode") == "tiled":
+            pending["segment_arguments"] = tool_args
+            for file in file_context or []:
+                if file.get("file_path") and Path(file["file_path"]).resolve() == Path(pending["file_path"]):
+                    pending["file_id"] = file.get("id")
+                    break
+        return result
+
     async def process_message(
         self,
         message: str,
@@ -225,9 +292,49 @@ class AgentService:
         used_files = []
         tool_results = []
 
-        print(f"DEBUG agent_service: file_context = {file_context}")
         if file_context:
             used_files = [f.get("id", "") for f in file_context]
+        async def segment(tool_name, query, files, args, *, skip_tiled_archive: bool = False):
+            return await self._segment(
+                tool_name, query, files, args, pending_large_cloud_confirmation,
+                skip_tiled_archive=skip_tiled_archive,
+            )
+
+        pending = pending_large_cloud_confirmation or {}
+        native = None
+        if resumes_tiled_segmentation(message, pending):
+            if not _matching_pending_file(file_context, pending.get("file_path")):
+                primary = {
+                    "status": "error" if pending.get("action") == "retry" else "needs_confirmation",
+                    "message": "请重新选择原点云，再确认或重试分块。",
+                    "data": {"pending_confirmation": pending},
+                }
+                entries = [{"tool": pending["requested_tool"], "arguments": {}, "result": primary}]
+            elif pending.get("forest_arguments"):
+                engines = sorted({tool["name"] for tool in mcp_service.get_tool_catalog()} & SEGMENTATION_TOOLS)
+                entries, primary = await analyze_forest(message, file_context, pending["forest_arguments"], segment, engines)
+            else:
+                selected = pending["requested_tool"]
+                primary = await segment(selected, message, file_context, pending.get("segment_arguments"))
+                entries = [{"tool": selected, "arguments": {}, "result": primary}]
+            native = primary["message"], entries, primary
+        elif uses_deepseek_api():
+            native = await run_deepseek_workflow(message, _compact_history(history), file_context or [], segment)
+        if native is not None:
+            content, entries, primary = native
+            return {
+                "content": content,
+                "thoughts": [{"step": "completed", "thought": primary.get("message") or "已生成回答",
+                              "tool_calls": [entry["tool"] for entry in entries], "progress": 100}],
+                "visualizations": [
+                    visualization for entry in entries
+                    for visualization in parse_tool_result_for_visualization(entry["tool"], entry["result"])
+                ],
+                "used_files": used_files,
+                "tool_results": entries,
+                "output_path": primary.get("output_path"),
+                "tool_data": primary.get("data"),
+            }
         tool_call_info = await llm_service.select_tool(
             message=message,
             history=history,
@@ -249,44 +356,11 @@ class AgentService:
             )
 
             if tool_name in SEGMENTATION_TOOLS:
-                tool_args = dict(tool_call_info.get("arguments") or {})
-                llm_allow_flag = bool(tool_args.get("allow_large_cloud", False))
-                pending_path = (
-                    (pending_large_cloud_confirmation or {}).get("file_path")
-                    if isinstance(pending_large_cloud_confirmation, dict)
-                    else None
+                tool_result = await self._segment(
+                    tool_name, message, file_context, tool_call_info.get("arguments"),
+                    pending_large_cloud_confirmation,
                 )
-                current_cloud = None
-                try:
-                    selected_inputs = mcp_service.select_segmentation_inputs(file_context)
-                    current_cloud = selected_inputs.get("point_cloud")
-                except Exception:
-                    current_cloud = None
-
-                same_file_pending = False
-                if pending_path and current_cloud:
-                    try:
-                        same_file_pending = Path(pending_path).resolve() == Path(current_cloud).resolve()
-                    except OSError:
-                        same_file_pending = str(pending_path) == str(current_cloud)
-
-                large_cloud_confirmed = bool(
-                    same_file_pending
-                    and is_explicit_large_cloud_confirmation(message, llm_allow_flag)
-                )
-                if tool_name == AUTO_SEGMENTATION_TOOL and (large_cloud_confirmed or "allow_large_cloud" in tool_args):
-                    # Never trust LLM-only allow_large_cloud=True without backend pending state.
-                    tool_args["allow_large_cloud"] = large_cloud_confirmed
-                call_kwargs: Dict[str, Any] = {"arguments": tool_args}
-                if large_cloud_confirmed:
-                    call_kwargs["large_cloud_confirmed"] = True
-                tool_result = await mcp_service.call_tool(
-                    tool_name,
-                    message,
-                    file_context,
-                    **call_kwargs,
-                )
-            elif tool_name == NORMALS_TOOL or tool_name in RASTER_PRODUCT_TOOLS:
+            elif tool_name == NORMALS_TOOL or tool_name in RASTER_PRODUCT_TOOLS | POINT_CLOUD_TOOLS:
                 tool_result = await mcp_service.call_tool(
                     tool_name, message, file_context, arguments=tool_call_info.get("arguments")
                 )

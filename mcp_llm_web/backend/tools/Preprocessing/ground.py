@@ -112,33 +112,33 @@ def _fallback_ground_filter(
     return ground_idx, non_ground_idx
 
 
-def _run_csf_in_subprocess(xyz, cloth_resolution, class_threshold):
-    if not _HAS_CSF:
-        return _fallback_ground_filter(xyz, cloth_resolution, class_threshold)
-
-    input_data = {
-        "xyz": xyz.tolist(),
-        "cloth_resolution": cloth_resolution,
-        "class_threshold": class_threshold,
-    }
-
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _CSF_SCRIPT],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-
-    stdout, stderr = proc.communicate(json.dumps(input_data))
-
-    if proc.returncode != 0:
-        return _fallback_ground_filter(xyz, cloth_resolution, class_threshold)
-
-    result = json.loads(stderr)
-    return np.array(result["ground"], dtype=np.int64), np.array(result["non_ground"], dtype=np.int64)
+def filter_ground_indices(
+    xyz: np.ndarray, cloth_resolution: float = 0.1, class_threshold: float = 0.3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ground/non-ground row indices using CSF or the SciPy fallback."""
+    if _HAS_CSF:
+        input_data = {
+            "xyz": xyz.tolist(),
+            "cloth_resolution": cloth_resolution,
+            "class_threshold": class_threshold,
+        }
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", _CSF_SCRIPT],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            _, stderr = proc.communicate(json.dumps(input_data))
+            if proc.returncode == 0:
+                result = json.loads(stderr)
+                return np.asarray(result["ground"], dtype=np.int64), np.asarray(result["non_ground"], dtype=np.int64)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return _fallback_ground_filter(xyz, cloth_resolution, class_threshold)
 
 
 @mcp.tool(
@@ -194,7 +194,7 @@ async def extract_ground_points(
 
     xyz = df[["x", "y", "z"]].values
 
-    ground_index, non_ground_index = _run_csf_in_subprocess(xyz, cloth_resolution, class_threshold)
+    ground_index, non_ground_index = filter_ground_indices(xyz, cloth_resolution, class_threshold)
 
     ground_points = xyz[ground_index]
     non_ground_points = xyz[non_ground_index]

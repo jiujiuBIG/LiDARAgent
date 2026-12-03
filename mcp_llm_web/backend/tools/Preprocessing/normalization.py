@@ -1,128 +1,92 @@
 import os
 import sys
-import json
-import subprocess
+from pathlib import Path
 
 current_file_path = os.path.abspath(__file__)
 current_dir = os.path.dirname(current_file_path)
 project_root = os.path.dirname(os.path.dirname(current_dir))
 sys.path.append(project_root)
 
-import importlib.util
 import numpy as np
-import pandas as pd
 import laspy
-from scipy.spatial import cKDTree
 from mcp.server.fastmcp import FastMCP
 from tools.Preprocessing.read import read_point_cloud
 from tools.Preprocessing.write import dataframe_to_las
 from tools.Preprocessing.utils import clean_point_cloud, get_xyz_array
-from tools.Preprocessing.ground import _fallback_ground_filter
+from tools.Preprocessing.ground import filter_ground_indices
+from tools.Segmentation.point_instances import (
+    HEIGHT_DIMENSION, compute_height_above_ground, interpolate_ground_elevation,
+)
 
 try:
     import ground_raster
 except ImportError:
     ground_raster = None
 
-_HAS_CSF = importlib.util.find_spec("CSF") is not None
-
 mcp = FastMCP("PointCloudNormalizer")
-
-_CSF_SCRIPT = '''
-import sys
-import os
-import numpy as np
-import json
-
-os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
-import CSF
-
-def run_csf(xyz_data, cloth_resolution):
-    csf = CSF.CSF()
-    csf.params.bSloopSmooth = False
-    csf.params.cloth_resolution = cloth_resolution
-    csf.params.iter_time = 500
-    csf.params.class_threshold = 0.3
-    csf.params.rigidness = 3
-    
-    csf.setPointCloud(xyz_data)
-    ground_index = CSF.VecInt()
-    non_ground_index = CSF.VecInt()
-    csf.do_filtering(ground_index, non_ground_index)
-    
-    return np.array(ground_index).tolist(), np.array(non_ground_index).tolist()
-
-if __name__ == "__main__":
-    data = json.load(sys.stdin)
-    ground_idx, non_ground_idx = run_csf(np.array(data["xyz"]), data["cloth_resolution"])
-    result = {"ground": ground_idx, "non_ground": non_ground_idx}
-    json.dump(result, sys.stderr)
-'''
 
 
 def _normalize_heights_idw(xyz: np.ndarray, ground: np.ndarray) -> np.ndarray:
-    """Subtract IDW-interpolated ground elevation from XYZ coordinates."""
     normalized = xyz.astype(np.float64, copy=True)
-    if len(ground) == 0:
-        normalized[:, 2] = normalized[:, 2] - float(np.min(normalized[:, 2]))
-        return normalized
-    k = min(8, len(ground))
-    tree = cKDTree(ground[:, :2].astype(np.float64))
-    dists, idxs = tree.query(xyz[:, :2].astype(np.float64), k=k, workers=-1)
-    if k == 1:
-        gz = ground[idxs, 2]
+    if len(ground):
+        elevation = interpolate_ground_elevation(
+            normalized[:, :2], ground[:, :2].astype(np.float64), ground[:, 2].astype(np.float64),
+            distance_floor=1e-6, exact_distance=1e-9, workers=-1,
+        )
     else:
-        dists = np.asarray(dists, dtype=np.float64)
-        gz_neighbors = ground[idxs, 2].astype(np.float64)
-        exact = dists[:, 0] <= 1e-9
-        weights = 1.0 / np.maximum(dists, 1e-6)
-        gz = np.sum(weights * gz_neighbors, axis=1) / np.sum(weights, axis=1)
-        if np.any(exact):
-            gz[exact] = gz_neighbors[exact, 0]
-    normalized[:, 2] = normalized[:, 2] - gz
+        elevation = float(np.min(normalized[:, 2]))
+    normalized[:, 2] -= elevation
     return normalized
 
 
-def _run_csf_in_subprocess(xyz, cloth_resolution):
-    """在子进程中运行CSF，避免日志干扰MCP协议；无CSF时自动回退跨平台地面滤波"""
-    if not _HAS_CSF:
-        return _fallback_ground_filter(xyz, cloth_resolution, class_threshold=0.3)
+def _write_height_dimension(file_path: str, output_path: str) -> dict:
+    source = Path(file_path)
+    if source.suffix.lower() not in (".las", ".laz"):
+        raise ValueError("保留原始 Z 需要 LAS 或 LAZ。")
+    cloud = laspy.read(source)
+    hag, method = compute_height_above_ground(cloud)
+    finite = hag[np.isfinite(hag)]
+    if not len(finite):
+        raise ValueError("点云没有有效的离地高度。")
+    dimensions = {name.lower(): name for name in cloud.point_format.dimension_names}
+    field = dimensions.get(HEIGHT_DIMENSION)
+    if field is None:
+        cloud.add_extra_dim(laspy.ExtraBytesParams(name=HEIGHT_DIMENSION, type=np.float64))
+        cloud[HEIGHT_DIMENSION] = hag
+    elif np.asarray(cloud[field]).dtype != np.dtype("float64"):
+        raise ValueError("已有 lidaragent_hag 字段须为 float64 类型的米制离地高度。")
+    elif method != "existing_field":
+        cloud[field] = hag
 
-    input_data = {
-        "xyz": xyz.tolist(),
-        "cloth_resolution": cloth_resolution,
+    folder = Path(output_path)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{source.stem}_hag.las"
+    cloud.write(target)
+    return {
+        "status": "success",
+        "output_path": str(target),
+        "message": "已保留原始坐标并写出米制离地高度。",
+        "data": {
+            "height_field": field or HEIGHT_DIMENSION,
+            "hag_method": method,
+            "height_min": round(float(finite.min()), 2),
+            "height_max": round(float(finite.max()), 2),
+        },
     }
-
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _CSF_SCRIPT],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-
-    stdout, stderr = proc.communicate(json.dumps(input_data))
-
-    if proc.returncode != 0:
-        return _fallback_ground_filter(xyz, cloth_resolution, class_threshold=0.3)
-
-    result = json.loads(stderr)
-    return np.array(result["ground"], dtype=np.int64), np.array(result["non_ground"], dtype=np.int64)
 
 
 @mcp.tool(
     name="normalize_point_cloud",
     description=(
         "Normalize point cloud heights relative to ground surface. "
-        "Uses CSF algorithm to detect ground points and calculates height above ground for all points. "
+        "Uses CSF to detect ground points for legacy Z normalization. "
+        "Set preserve_z=true for LAS/LAZ to retain source Z and write or reuse lidaragent_hag. "
         "If the user does not provide the file_path, ask them to clarify it. "
         "If the user does not specify an output path, results will be saved in the current directory."
     ),
 )
 async def normalize_point_cloud(
-    file_path: str, output_path: str = "./", cloth_resolution: float = 0.1
+    file_path: str, output_path: str = "./", cloth_resolution: float = 0.1, preserve_z: bool = False
 ) -> dict:
     """
     Normalize point cloud heights relative to ground surface.
@@ -140,6 +104,12 @@ async def normalize_point_cloud(
             "data": dict | None
         }
     """
+    if preserve_z:
+        try:
+            return _write_height_dimension(file_path, output_path)
+        except (ValueError, OSError, laspy.errors.LaspyException) as exc:
+            return {"status": "error", "output_path": None, "message": str(exc), "data": None}
+
     try:
         df = read_point_cloud(file_path)
     except Exception as e:
@@ -162,7 +132,7 @@ async def normalize_point_cloud(
 
     xyz = get_xyz_array(df_clean)
 
-    ground_index, non_ground_index = _run_csf_in_subprocess(xyz, cloth_resolution)
+    ground_index, non_ground_index = filter_ground_indices(xyz, cloth_resolution)
 
     ground = xyz[ground_index]
     nonground = xyz[non_ground_index]

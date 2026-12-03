@@ -1,11 +1,49 @@
 import uuid
 from pathlib import Path
 from typing import List
-from fastapi import APIRouter, UploadFile, File, HTTPException
+import anyio
+from fastapi import APIRouter, UploadFile, File, HTTPException, Request
+from fastapi.routing import APIRoute
+from starlette.formparsers import MultiPartException
 from app.core.config import settings
 from app.models.database import db_service
 
-files_router = APIRouter(prefix="/files", tags=["files"])
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+MULTIPART_OVERHEAD_BYTES = 1024 * 1024
+
+
+def _upload_limit_message():
+    return f"文件大小超过限制: {settings.MAX_UPLOAD_SIZE / 1024 / 1024}MB"
+
+
+class UploadBodyLimitRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+        if not self.path.endswith("/upload") or "POST" not in self.methods:
+            return handle
+
+        async def bounded(request: Request):
+            budget = settings.MAX_UPLOAD_SIZE + MULTIPART_OVERHEAD_BYTES
+            declared = request.headers.get("content-length", "")
+            if declared.isdecimal() and int(declared) > budget:
+                raise HTTPException(status_code=400, detail=_upload_limit_message())
+            size = 0
+
+            async def receive():
+                nonlocal size
+                message = await request.receive()
+                size += len(message.get("body", b""))
+                if size > budget:
+                    # The multipart parser closes any spool files already opened on this exception.
+                    raise MultiPartException(_upload_limit_message())
+                return message
+
+            return await handle(Request(request.scope, receive=receive))
+
+        return bounded
+
+
+files_router = APIRouter(prefix="/files", tags=["files"], route_class=UploadBodyLimitRoute)
 
 
 def get_file_type(filename: str) -> str:
@@ -24,33 +62,38 @@ def get_file_type(filename: str) -> str:
 
 @files_router.post("/upload")
 async def upload_file(file: UploadFile = File(...)):
-    ext = Path(file.filename or "").suffix.lower()
+    filename = Path((file.filename or "").replace("\\", "/")).name
+    ext = Path(filename).suffix.lower()
 
     if ext not in settings.ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"不支持的文件格式: {ext}")
 
-    content = await file.read()
-
-    if len(content) > settings.MAX_UPLOAD_SIZE:
-        raise HTTPException(
-            status_code=400,
-            detail=f"文件大小超过限制: {settings.MAX_UPLOAD_SIZE / 1024 / 1024}MB",
-        )
-
-    file_type = get_file_type(file.filename or "unknown")
+    file_type = get_file_type(filename)
     file_id = str(uuid.uuid4())
-    file_path = settings.UPLOADS_DIR / f"{file_id}_{file.filename}"
-
-    with open(file_path, "wb") as f:
-        f.write(content)
-
-    file_db = await db_service.add_file(
-        file_id=file_id,
-        filename=file.filename or "unknown",
-        file_type=file_type,
-        file_size=len(content),
-        file_path=str(file_path),
-    )
+    file_path = settings.UPLOADS_DIR / f"{file_id}_{filename}"
+    partial = settings.UPLOADS_DIR / f".{file_id}.upload"
+    size = 0
+    try:
+        async with await anyio.open_file(partial, "xb") as target:
+            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+                size += len(chunk)
+                if size > settings.MAX_UPLOAD_SIZE:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=_upload_limit_message(),
+                    )
+                await target.write(chunk)
+        partial.replace(file_path)
+        try:
+            file_db = await db_service.add_file(
+                file_id=file_id, filename=filename, file_type=file_type,
+                file_size=size, file_path=str(file_path),
+            )
+        except BaseException:
+            file_path.unlink(missing_ok=True)
+            raise
+    finally:
+        partial.unlink(missing_ok=True)
 
     return {
         "file_id": file_db.id,

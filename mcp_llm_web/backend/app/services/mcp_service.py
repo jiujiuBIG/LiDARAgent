@@ -41,6 +41,18 @@ PREPROCESSING_TOOLS = frozenset({
     "voxel_downsample",
 })
 RASTER_PRODUCT_TOOLS = frozenset({"generate_dsm", "generate_dtm", "generate_chm"})
+ATTRIBUTE_EXTRACTION_TOOL = "extract_point_cloud_by_attribute"
+LEWOS_TOOL = "classify_leaf_wood_lewos"
+QSM_TOOL = "build_tree_qsm"
+SINGLE_TREE_TOOLS = frozenset({LEWOS_TOOL, QSM_TOOL})
+POINT_CLOUD_TOOL_OUTPUTS = {
+    "inspect_point_cloud": (".json",),
+    "grid_point_cloud_statistics": (".tif",),
+    ATTRIBUTE_EXTRACTION_TOOL: (".las", ".laz"),
+    LEWOS_TOOL: (".zip",),
+    QSM_TOOL: (".zip",),
+}
+POINT_CLOUD_TOOLS = frozenset(POINT_CLOUD_TOOL_OUTPUTS)
 
 # TOOL_TRIGGERS = {
 #     "read_point_cloud": ["读取点云", "加载点云", "打开点云", "read point cloud", "load point cloud", "open point cloud"],
@@ -94,7 +106,8 @@ class MCPService:
             command=executable,
             args=[server_script_path],
             env={
-                **os.environ,
+                **{key: value for key, value in os.environ.items()
+                   if key.upper() not in {"LLM_API_KEY", "DEEPSEEK_API_KEY"}},
                 "PYTHONPATH": os.pathsep.join(
                     filter(None, (str(settings.BASE_DIR), os.environ.get("PYTHONPATH")))
                 ),
@@ -146,10 +159,12 @@ class MCPService:
             "ForestParams/9.FHD.py", "ForestParams/10.Filling.py",
             "Preprocessing/normalization.py", "Preprocessing/ground.py",
             "Preprocessing/filter.py", "Preprocessing/clip.py", "Preprocessing/convert.py",
+            "Preprocessing/point_cloud_tools.py",
             "Preprocessing/downsample.py", "Product/dsm.py", "Product/dtm.py", "Product/chm.py",
             "Preprocessing/estimate_normals.py", "Segmentation/watershed_segmentation.py",
             "Segmentation/pycrown_segmentation.py", "Segmentation/segmentanytree_segmentation.py",
             "Segmentation/treelearn_segmentation.py", "Segmentation/auto_segmentation.py",
+            "Segmentation/lewos_classification.py", "Segmentation/qsm_modeling.py",
         )
         sem = asyncio.Semaphore(max(1, int(max_concurrency)))
 
@@ -192,6 +207,8 @@ class MCPService:
         arguments: Optional[Dict[str, Any]] = None,
         *,
         large_cloud_confirmed: bool = False,
+        force_tiling: bool = False,
+        skip_tiled_archive: bool = False,
     ) -> dict:
         print()
         if tool_name not in self.all_tools:
@@ -203,7 +220,6 @@ class MCPService:
             }
 
         tool_info = self.all_tools[tool_name]
-        session = tool_info["session"]
         input_schema = tool_info.get("inputSchema", {})
 
         try:
@@ -221,10 +237,20 @@ class MCPService:
                 args = self.parse_auto_segmentation_args(file_context, arguments)
             elif tool_name in RASTER_PRODUCT_TOOLS:
                 args = self.parse_raster_product_args(tool_name, file_context, arguments)
+            elif tool_name in POINT_CLOUD_TOOLS:
+                args = self.parse_point_cloud_tool_args(file_context, arguments, input_schema)
             else:
                 args = self.parse_tool_args(tool_name, query, input_schema, file_context)
 
             if tool_name in SEGMENTATION_TOOLS:
+                from app.services.tiled_workflow import maybe_run_tiled
+
+                tiled = await maybe_run_tiled(
+                    self, tool_name, query, args, confirmed=large_cloud_confirmed,
+                    force_tiling=force_tiling, skip_archive=skip_tiled_archive,
+                )
+                if tiled is not None:
+                    return tiled
                 gate_response = self._enforce_large_cloud_gate(
                     tool_name, args, large_cloud_confirmed=large_cloud_confirmed
                 )
@@ -233,14 +259,18 @@ class MCPService:
         except ValueError as exc:
             return {"status": "error", "output_path": None, "message": str(exc), "data": None}
 
+        return await self._invoke_registered_tool(tool_name, args)
+
+    async def _invoke_registered_tool(self, tool_name, args):
         try:
+            session = self.all_tools[tool_name]["session"]
             result = await session.call_tool(tool_name, args)
             raw_result = result.content[0].text if result.content else "{}"
 
             if getattr(result, "isError", False):
                 raise ValueError(raw_result)
 
-            if tool_name in (
+            if tool_name in POINT_CLOUD_TOOLS or tool_name in (
                 NORMALS_TOOL,
                 WATERSHED_TOOL,
                 PYCROWN_TOOL,
@@ -644,6 +674,21 @@ class MCPService:
                 tool_arguments["cloth_resolution"] = float(cloth_resolution)
 
         return tool_arguments
+
+    def parse_point_cloud_tool_args(
+        self, file_context: Optional[list], arguments: Optional[dict], input_schema: dict
+    ) -> dict:
+        if len(file_context or []) != 1:
+            raise ValueError("请上传或选择一份 LAS/LAZ 点云。")
+        path = Path(file_context[0].get("file_path") or "")
+        if path.suffix.lower() not in (".las", ".laz") or not path.is_file():
+            raise ValueError("所选 LAS/LAZ 不可用，请重新上传或选择。")
+
+        parameters = input_schema.get("properties", {}).keys() - {"file_path", "output_path"}
+        args = {key: value for key, value in (arguments or {}).items() if key in parameters}
+        if "coordinate_unit" in parameters and file_context[0].get("forest_input_kind") == "leaf_wood":
+            args.setdefault("coordinate_unit", "m")
+        return {**args, "file_path": str(path), "output_path": str(settings.RESULTS_DIR / uuid4().hex)}
 
     def parse_tool_args(
         self, tool_name: str, query: str, input_schema: Dict, file_context: list = None

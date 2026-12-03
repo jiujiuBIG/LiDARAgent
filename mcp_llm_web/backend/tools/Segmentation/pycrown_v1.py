@@ -7,6 +7,7 @@ import json
 import math
 from math import hypot
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
@@ -36,6 +37,11 @@ else:
         las_height_above_ground, recover_occluded_instances, select_separated_crown_tops, write_instance_cloud,
     )
     from spatial_inputs import require_metric_crs, validate_chm, validate_point_cloud_alignment
+
+if not __package__:
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from tools.Product.raster_grid import segmentation_surface_grid, segmentation_terrain_grid
 
 try:
     from tools.Segmentation.pycrown_pilot import DalponteSettings, crown_features, dalponte_labels
@@ -180,33 +186,6 @@ def read_grids(chm_path, dsm_path, dtm_path, las_path=None):
                 las_path=resolved_las, ground_reference='dtm')
 
 
-def _grid_reduce(x, y, z, minx, maxy, res, shape, how='max'):
-    nrows, ncols = shape
-    col = np.clip(np.floor((x - minx) / res).astype(np.int64), 0, ncols - 1)
-    row = np.clip(np.floor((maxy - y) / res).astype(np.int64), 0, nrows - 1)
-    flat = row * ncols + col
-    size = nrows * ncols
-    if how == 'max':
-        out = np.full(size, -np.inf, dtype=np.float64)
-        np.maximum.at(out, flat, z)
-    else:
-        out = np.full(size, np.inf, dtype=np.float64)
-        np.minimum.at(out, flat, z)
-    out = out.reshape(nrows, ncols)
-    out[~np.isfinite(out)] = np.nan
-    return out
-
-
-def _fill_nearest(arr):
-    mask = ~np.isfinite(arr)
-    if not mask.any():
-        return arr
-    if mask.all():
-        return np.zeros_like(arr)
-    idx = ndimage.distance_transform_edt(mask, return_distances=False, return_indices=True)
-    return arr[tuple(idx)]
-
-
 def build_grid_from_las(las_path: Path, resolution_m: float = 0.5, default_crs: str | None = None) -> Grid:
     """Build an aligned CHM, DSM and DTM Grid directly from a LAS/LAZ point cloud."""
     resolved = Path(las_path)
@@ -236,25 +215,20 @@ def build_grid_from_las(las_path: Path, resolution_m: float = 0.5, default_crs: 
     transform = from_origin(minx, maxy, resolution_m, resolution_m)
     del las
 
-    dsm_raw = _grid_reduce(x, y, z, minx, maxy, resolution_m, shape, 'max')
+    grid = (minx, maxy, resolution_m, shape)
     ground_mask = cls == 2
     del cls
     ground_reference = None
     if np.any(ground_mask):
-        dtm_raw = _grid_reduce(x[ground_mask], y[ground_mask], z[ground_mask], minx, maxy, resolution_m, shape, 'min')
-        dtm = ndimage.median_filter(_fill_nearest(dtm_raw), size=3, mode='nearest')
+        dtm = segmentation_terrain_grid(x[ground_mask], y[ground_mask], z[ground_mask], *grid)
         ground_reference = 'classified_ground'
     elif float(np.percentile(z, 5)) >= -0.5 and float(np.percentile(z, 1)) <= 0.5:
-        dtm = np.zeros_like(dsm_raw)
+        dtm = np.zeros(shape, dtype=np.float64)
     else:
-        dtm_raw = _grid_reduce(x, y, z, minx, maxy, resolution_m, shape, 'min')
-        dtm = ndimage.median_filter(_fill_nearest(dtm_raw), size=3, mode='nearest')
+        dtm = segmentation_terrain_grid(x, y, z, *grid)
     del ground_mask
 
-    occ = np.isfinite(dsm_raw)
-    dist = ndimage.distance_transform_edt(~occ, sampling=resolution_m)
-    dsm = _fill_nearest(dsm_raw)
-    dsm[dist > 1.0] = dtm[dist > 1.0]
+    dsm, occ = segmentation_surface_grid(x, y, z, *grid, fill=dtm)
     chm = np.maximum(0.0, dsm - dtm).astype(np.float32)
     dsm = dsm.astype(np.float32)
     dtm = dtm.astype(np.float32)

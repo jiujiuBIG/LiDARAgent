@@ -9,13 +9,19 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from app.core.config import settings
 from app.models.database import MessageModel, db_service
-from app.services.agent_service import agent_service
+from app.services.agent_service import agent_service, resumes_tiled_segmentation
+from app.services.deepseek_workflow import FOREST_WORKFLOW_TOOL
+from app.services.forest_artifacts import instance_cloud, sibling_result_file
 from app.services.mcp_service import (
+    ATTRIBUTE_EXTRACTION_TOOL,
     AUTO_SEGMENTATION_TOOL,
     DEEP_SEGMENTATION_TOOLS,
     FOREST_PARAMETER_TOOLS,
     FOREST_STRUCTURE_TOOLS,
+    LEWOS_TOOL,
     NORMALS_TOOL,
+    POINT_CLOUD_TOOL_OUTPUTS,
+    POINT_CLOUD_TOOLS,
     PREPROCESSING_TOOLS,
     PYCROWN_TOOL,
     RASTER_PRODUCT_TOOLS,
@@ -78,12 +84,14 @@ def downloadable_tool_result(
     allowed_tools = {
         NORMALS_TOOL: (".las",),
         WATERSHED_TOOL: (".zip", ".tif", ".geojson", ".shp"),
+        FOREST_WORKFLOW_TOOL: (".zip",),
         PYCROWN_TOOL: (".zip", ".tif", ".gpkg", ".las"),
         **{name: (".zip",) for name in DEEP_SEGMENTATION_TOOLS | {AUTO_SEGMENTATION_TOOL}},
         **{name: (".csv",) for name in FOREST_PARAMETER_TOOLS},
         **{name: (".csv", ".tif") for name in FOREST_STRUCTURE_TOOLS},
         **{name: (".las", ".laz", ".ply", ".txt", ".xyz") for name in PREPROCESSING_TOOLS},
         **{name: (".tif",) for name in RASTER_PRODUCT_TOOLS},
+        **POINT_CLOUD_TOOL_OUTPUTS,
     }
     for entry in tool_results:
         if not isinstance(entry, dict):
@@ -95,7 +103,9 @@ def downloadable_tool_result(
         if not isinstance(result, dict):
             continue
         status = result.get("status")
-        if status != "success" and not (tool_name in FOREST_PARAMETER_TOOLS and status == "warning"):
+        if status != "success" and not (
+            tool_name in FOREST_PARAMETER_TOOLS | {FOREST_WORKFLOW_TOOL} and status == "warning"
+        ):
             continue
         output_path = result.get("output_path")
         if not isinstance(output_path, str) or not output_path:
@@ -109,20 +119,25 @@ def downloadable_tool_result(
     return None
 
 
-def sibling_result_file(output_path: Path, filename: str) -> Optional[Path]:
-    candidate = output_path.with_name(filename)
-    try:
-        if candidate.resolve(strict=True) == candidate and candidate.is_file():
-            return candidate
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return None
-
-
 def reusable_result_file(message: Optional[MessageModel]) -> Optional[tuple[Path, str]]:
     normal_file = normal_result_file(message, NORMALS_TOOL)
     if normal_file is not None:
         return normal_file, "point_cloud"
+    extraction = downloadable_tool_result(message, ATTRIBUTE_EXTRACTION_TOOL)
+    if extraction is not None:
+        return extraction[0], "point_cloud"
+    classified = downloadable_tool_result(message, LEWOS_TOOL)
+    if classified is not None:
+        cloud = sibling_result_file(classified[0], "leaf_wood.las")
+        if cloud is not None:
+            return cloud, "leaf_wood"
+
+    workflow_result = downloadable_tool_result(message, FOREST_WORKFLOW_TOOL)
+    if workflow_result is not None:
+        workflow_path, _ = workflow_result
+        workflow_instance = sibling_result_file(workflow_path, "tree_instances.las")
+        if workflow_instance is not None:
+            return workflow_instance, "tree_instances"
 
     legacy_crown = None
     for tool in (PYCROWN_TOOL, WATERSHED_TOOL, *sorted(DEEP_SEGMENTATION_TOOLS), AUTO_SEGMENTATION_TOOL):
@@ -138,30 +153,10 @@ def reusable_result_file(message: Optional[MessageModel]) -> Optional[tuple[Path
         data = tool_result.get("data")
         if not isinstance(data, dict):
             data = {}
-        engine = tool
-        if tool == AUTO_SEGMENTATION_TOOL:
-            routing = data.get("routing")
-            engine = routing.get("selected_tool") if isinstance(routing, dict) else None
-        if not isinstance(engine, str):
-            continue
-        if engine in DEEP_SEGMENTATION_TOOLS:
-            exported_cloud = data.get("segmented_cloud")
-            if isinstance(exported_cloud, str):
-                exported_path = Path(exported_cloud)
-                if exported_path.suffix.lower() in (".las", ".laz"):
-                    instance = sibling_result_file(path, exported_path.name)
-                    if instance is not None:
-                        return instance, "tree_instances"
-            continue
-        if engine not in (PYCROWN_TOOL, WATERSHED_TOOL):
-            continue
-        records_instance_export = "point_instance_export" in data
-        if records_instance_export and data["point_instance_export"] is None:
-            continue
-        instance = sibling_result_file(path, "tree_instances.las")
+        instance = instance_cloud(tool, path, data)
         if instance is not None:
             return instance, "tree_instances"
-        if tool == PYCROWN_TOOL and not records_instance_export:
+        if tool == PYCROWN_TOOL and "point_instance_export" not in data:
             legacy_crown = sibling_result_file(path, "trees.las")
 
     return (legacy_crown, "crown_points") if legacy_crown is not None else None
@@ -204,12 +199,18 @@ def pending_large_cloud_confirmation_from_history(
         if not isinstance(entry, dict):
             continue
         res = entry.get("result")
-        if not isinstance(res, dict) or res.get("status") != "needs_confirmation":
+        if not isinstance(res, dict):
             continue
         data = res.get("data")
         if not isinstance(data, dict):
             continue
         pending = data.get("pending_confirmation")
+        if (res.get("status") == "error" and isinstance(pending, dict)
+                and pending.get("processing_mode") == "tiled" and pending.get("action") == "retry"
+                and pending.get("file_path")):
+            return pending
+        if res.get("status") != "needs_confirmation":
+            continue
         if isinstance(pending, dict) and pending.get("file_path"):
             return pending
         profile = data.get("profile")
@@ -218,6 +219,27 @@ def pending_large_cloud_confirmation_from_history(
                 "file_path": profile["file_path"],
                 "point_count": profile.get("point_count"),
             }
+    return None
+
+
+async def _restore_tiled_source(session_id, pending):
+    file_id = pending["file_id"]
+    prefix, _, message_id = file_id.partition(":")
+    source = None
+    if prefix == "result" and message_id.isdecimal():
+        message = await db_service.get_message(session_id, int(message_id))
+        selected = reusable_result_file(message)
+        if selected:
+            path, kind = selected
+            source = {"id": file_id, "filename": path.name, "file_type": path.suffix[1:].lower(),
+                      "file_path": str(path), "forest_input_kind": kind}
+    else:
+        original = await db_service.get_file(file_id)
+        if original:
+            source = {"id": original.id, "filename": original.filename, "file_type": original.file_type,
+                      "file_path": original.file_path}
+    if source and Path(source["file_path"]).resolve() == Path(pending["file_path"]).resolve():
+        return source
     return None
 
 
@@ -264,6 +286,12 @@ async def send_message(request: ChatRequest, http_request: Request):
 
     history = await db_service.get_messages(session_id)
     pending_large_cloud = pending_large_cloud_confirmation_from_history(history)
+    if (not file_context and not request.file_ids and request.result_message_id is None
+            and pending_large_cloud and pending_large_cloud.get("processing_mode") == "tiled"
+            and pending_large_cloud.get("file_id") and resumes_tiled_segmentation(request.message, pending_large_cloud)):
+        original = await _restore_tiled_source(session_id, pending_large_cloud)
+        if original:
+            file_context.append(original)
     history_dicts = [
         {"role": msg.role, "content": msg.content} for msg in history[-20:]
     ]
@@ -295,12 +323,13 @@ async def send_message(request: ChatRequest, http_request: Request):
 
     downloadable_tool_used = any(
         entry.get("tool") in (
-            {NORMALS_TOOL}
+            {NORMALS_TOOL, FOREST_WORKFLOW_TOOL}
             | SEGMENTATION_TOOLS
             | FOREST_PARAMETER_TOOLS
             | FOREST_STRUCTURE_TOOLS
             | PREPROCESSING_TOOLS
             | RASTER_PRODUCT_TOOLS
+            | POINT_CLOUD_TOOLS
         )
         for entry in result.get("tool_results", [])
     )

@@ -8,6 +8,7 @@ import rasterio
 from rasterio.crs import CRS
 from rasterio.transform import Affine, from_origin
 from scipy.interpolate import griddata
+from scipy.ndimage import distance_transform_edt, median_filter
 
 from tools.Preprocessing.read import read_point_cloud
 from tools.Preprocessing.utils import clean_point_cloud
@@ -72,6 +73,45 @@ def terrain_grid(source: RasterSource, ground: np.ndarray) -> np.ndarray:
     x = transform.c + (np.arange(width) + 0.5) * transform.a
     y = transform.f + (np.arange(height) + 0.5) * transform.e
     return griddata(ground[:, :2], ground[:, 2], (x[None, :], y[:, None]), method="linear").astype(np.float32)
+
+
+def reduce_xy_grid(x, y, values, west, north, resolution, shape, *, reduction="max"):
+    """Reduce points to north-up raster cells with clipped edge indices."""
+    rows, cols = shape
+    col = np.clip(np.floor((x - west) / resolution).astype(np.int64), 0, cols - 1)
+    row = np.clip(np.floor((north - y) / resolution).astype(np.int64), 0, rows - 1)
+    offsets = row * cols + col
+    if reduction == "max":
+        grid = np.full(rows * cols, -np.inf)
+        np.maximum.at(grid, offsets, values)
+    else:
+        grid = np.full(rows * cols, np.inf)
+        np.minimum.at(grid, offsets, values)
+    grid[~np.isfinite(grid)] = np.nan
+    return grid.reshape(shape)
+
+
+def _fill_nearest(grid):
+    missing = ~np.isfinite(grid)
+    if not missing.any():
+        return grid
+    if missing.all():
+        return np.zeros_like(grid)
+    nearest = distance_transform_edt(missing, return_distances=False, return_indices=True)
+    return grid[tuple(nearest)]
+
+
+def segmentation_terrain_grid(x, y, z, west, north, resolution, shape):
+    minima = reduce_xy_grid(x, y, z, west, north, resolution, shape, reduction="min")
+    return median_filter(_fill_nearest(minima), size=3, mode="nearest")
+
+
+def segmentation_surface_grid(x, y, heights, west, north, resolution, shape, *, fill, max_gap_m=1.0):
+    maxima = reduce_xy_grid(x, y, heights, west, north, resolution, shape)
+    occupied = np.isfinite(maxima)
+    distant = distance_transform_edt(~occupied, sampling=resolution) > max_gap_m
+    surface = np.where(distant, fill, _fill_nearest(maxima))
+    return surface, occupied
 
 
 def save_raster_product(source: RasterSource, values: np.ndarray, output_path: str, product: str) -> dict:

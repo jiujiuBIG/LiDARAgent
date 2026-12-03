@@ -7,6 +7,7 @@ import zipfile
 from dataclasses import dataclass
 from math import hypot
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from typing import Annotated
 
@@ -24,7 +25,6 @@ from scipy.ndimage import (
     gaussian_filter,
     label as nd_label,
     maximum_filter,
-    median_filter,
 )
 from scipy.spatial import cKDTree
 from shapely import get_parts, make_valid
@@ -44,6 +44,11 @@ else:
         las_height_above_ground, recover_occluded_instances, select_separated_crown_tops, write_instance_cloud,
     )
     from spatial_inputs import require_metric_crs, validate_chm, validate_point_cloud_alignment
+
+if not __package__:
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from tools.Product.raster_grid import segmentation_surface_grid, segmentation_terrain_grid
 
 mcp = FastMCP("WatershedTreeCrownSegmentation")
 
@@ -577,35 +582,10 @@ def merge_treetops(baseline, candidates, distance_m: float = 0.75, vertical_m: f
     return result
 
 
-def _grid_reduce(x, y, z, minx, maxy, res, shape, how="max"):
-    nrows, ncols = shape
-    col = np.clip(((x - minx) / res).astype(np.int64), 0, ncols - 1)
-    row = np.clip(((maxy - y) / res).astype(np.int64), 0, nrows - 1)
-    flat = row * ncols + col
-    size = nrows * ncols
-    if how == "max":
-        out = np.full(size, -np.inf)
-        np.maximum.at(out, flat, z)
-    else:
-        out = np.full(size, np.inf)
-        np.minimum.at(out, flat, z)
-    out = out.reshape(nrows, ncols)
-    out[~np.isfinite(out)] = np.nan
-    return out
-
-
-def _fill_nearest(arr):
-    mask = ~np.isfinite(arr)
-    if not mask.any():
-        return arr
-    if mask.all():
-        return np.zeros_like(arr)
-    idx = distance_transform_edt(mask, return_distances=False, return_indices=True)
-    return arr[tuple(idx)]
-
-
-def build_chm_and_normalized_cloud_from_las(source_path: Path, resolution: float = 0.5):
-    """Build a 0.5 m CHM, DTM, transform, CRS, and normalized point cloud from LAS/LAZ."""
+def build_chm_and_normalized_cloud_from_las(
+    source_path: Path, resolution: float = 0.5, *, include_chm: bool = True,
+):
+    """Build stem-search heights and, for direct LAS input, a registered canopy grid."""
     las = laspy.read(source_path)
     crs = require_metric_crs(las.header.parse_crs(), f"点云 {source_path.name}")
     x = np.asarray(las.x, dtype=float)
@@ -626,55 +606,38 @@ def build_chm_and_normalized_cloud_from_las(source_path: Path, resolution: float
 
     ground_mask = cls == 2
     del cls
-    has_classified_ground = bool(np.any(ground_mask))
-    if not has_classified_ground and explicit_height is not None and np.isfinite(explicit_height).any():
-        finite_h = np.isfinite(explicit_height)
-        chm_raw = _grid_reduce(
-            x[finite_h], y[finite_h], explicit_height[finite_h], minx, maxy, resolution, shape, "max"
-        )
-        occ = np.isfinite(chm_raw)
-        dist = distance_transform_edt(~occ, sampling=resolution)
-        chm = _fill_nearest(chm_raw)
-        chm[dist > 1.0] = 0.0
-        chm[~np.isfinite(chm)] = 0.0
-        chm[chm < 0] = 0.0
+    has_ground = bool(ground_mask.any())
+    has_hag = explicit_height is not None and np.isfinite(explicit_height).any()
+    grid = (minx, maxy, resolution, shape)
+    chm, occ = None, None
+    norm_z = np.full_like(z, np.nan)
+
+    if has_hag and (not include_chm or not has_ground):
         norm_z = explicit_height
-        del ground_mask, z
-    else:
-        dsm_raw = _grid_reduce(x, y, z, minx, maxy, resolution, shape, "max")
-        if has_classified_ground:
-            dtm_raw = _grid_reduce(x[ground_mask], y[ground_mask], z[ground_mask], minx, maxy, resolution, shape, "min")
-            dtm = median_filter(_fill_nearest(dtm_raw), size=3, mode="nearest")
+        if include_chm:
+            finite_hag = np.isfinite(norm_z)
+            chm, occ = segmentation_surface_grid(
+                x[finite_hag], y[finite_hag], norm_z[finite_hag], *grid, fill=0.0,
+            )
+    elif has_ground or include_chm:
+        if has_ground:
+            dtm = segmentation_terrain_grid(x[ground_mask], y[ground_mask], z[ground_mask], *grid)
+            cols = np.clip(np.floor((x - minx) / resolution).astype(np.int32), 0, shape[1] - 1)
+            rows = np.clip(np.floor((maxy - y) / resolution).astype(np.int32), 0, shape[0] - 1)
+            norm_z = z - dtm[rows, cols]
         elif float(np.percentile(z, 5)) >= -0.5 and float(np.percentile(z, 1)) <= 0.5:
-            dtm = np.zeros_like(dsm_raw)
+            dtm = np.zeros(shape, dtype=np.float64)
         else:
-            dtm_raw = _grid_reduce(x, y, z, minx, maxy, resolution, shape, "min")
-            dtm = median_filter(_fill_nearest(dtm_raw), size=3, mode="nearest")
-        del ground_mask
+            dtm = segmentation_terrain_grid(x, y, z, *grid)
+        if include_chm:
+            dsm, occ = segmentation_surface_grid(x, y, z, *grid, fill=dtm)
+            chm = dsm - dtm
 
-        occ = np.isfinite(dsm_raw)
-        dist = distance_transform_edt(~occ, sampling=resolution)
-        dsm = _fill_nearest(dsm_raw)
-        dsm[dist > 1.0] = dtm[dist > 1.0]
-
-        chm = dsm - dtm
+    if chm is not None:
         chm[~np.isfinite(chm)] = 0.0
         chm[chm < 0] = 0.0
-
-        cols = np.clip(np.floor((x - minx) / resolution).astype(np.int32), 0, shape[1] - 1)
-        rows = np.clip(np.floor((maxy - y) / resolution).astype(np.int32), 0, shape[0] - 1)
-        # Elevation heuristics may construct a 2-D CHM. Only measured ground
-        # classes or explicit point heights can establish a 3-D height reference.
-        if has_classified_ground:
-            norm_z = z - dtm[rows, cols]
-        elif explicit_height is not None:
-            norm_z = explicit_height
-        else:
-            norm_z = np.full_like(z, np.nan)
-        del rows, cols, z
     cloud = np.column_stack((x, y, norm_z))
-    del x, y, norm_z
-    return chm.astype(np.float64), occ, transform, crs_wkt, (resolution, resolution), cloud
+    return chm, occ, transform, crs_wkt, (resolution, resolution), cloud
 
 
 def supplement_treetops_from_cloud(baseline_points, cloud: np.ndarray, instance_evidence: dict | None = None):
@@ -857,7 +820,9 @@ async def segment_trees_watershed(
                             break
                 if pc_candidate is not None:
                     validate_point_cloud_alignment(pc_candidate, crs, bounds)
-                    _, _, _, _, _, cloud = build_chm_and_normalized_cloud_from_las(pc_candidate, resolution[0])
+                    _, _, _, _, _, cloud = build_chm_and_normalized_cloud_from_las(
+                        pc_candidate, resolution[0], include_chm=False
+                    )
                     cloud_path = pc_candidate
 
         mask = valid & (heights >= float(min_canopy_height_m))

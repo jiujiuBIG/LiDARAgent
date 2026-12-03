@@ -1,0 +1,782 @@
+{
+  "project": "LiDARAgent",
+  "plan_id": "lidaragent-phase2-20261202",
+  "version": "1.0.0",
+  "created_at": "2026-12-02",
+  "status": "ready",
+  "references": {
+    "meeting_minutes": "docs/LiDARAgent_会议纪要_20261201.md",
+    "delivery_report": "docs/LiDARAgent_本阶段交付与复测_20261202.md",
+    "handoff_doc": "docs/LiDARAgent_下一阶段交接_20261202.md",
+    "mindmap": "docs/LiDARAgent_MindMap.md"
+  },
+  "baseline": {
+    "git_branch": "feat/tree-segmentation",
+    "git_head_commit": "58567e0",
+    "runtime_env": {
+      "os": "Windows",
+      "python_venv": ".venv-lidar/Scripts/python.exe",
+      "python_version": "3.13.9",
+      "available_packages": [
+        "numpy",
+        "scipy",
+        "scikit-learn",
+        "networkx",
+        "laspy",
+        "rasterio",
+        "numba"
+      ],
+      "missing_optional_packages": [
+        "torch",
+        "open3d",
+        "igraph",
+        "trimesh",
+        "pyvista",
+        "alphashape"
+      ]
+    },
+    "regression_suite": {
+      "command": ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests",
+      "passed": 179,
+      "failed": 0,
+      "warnings": 1,
+      "deepseek_env_isolated": true
+    },
+    "completed_prerequisite_fixes": [
+      "deepseek_workflow.py 异步打包（asyncio.to_thread）与跳过中间重复 tiled_segmentation.zip 压缩",
+      "ForestParameterAgent 非分块大点云分批触发、单棵超大树独占批次与临时批次 CSV 清理",
+      "point_instances.py 与 tiled_segmentation.py 统一 LAS 额外维度大小写不敏感校验",
+      "mcp_llm_web/backend/tests/conftest.py 离线测试 LLM 配置隔离"
+    ]
+  },
+  "contracts": {
+    "las_instance_schema": {
+      "tree_id_dimension": {
+        "name": "lidaragent_tree_id",
+        "dtype": "int32",
+        "unassigned_value": 0
+      },
+      "hag_dimension": {
+        "name": "lidaragent_hag",
+        "dtype": "float64",
+        "unit": "metre"
+      },
+      "invariants": [
+        "保留原始 Classification 点分类字段，禁止用树号覆盖 Classification",
+        "保留原始点数、点序、XYZ scales/offsets、CRS 及全部原始字段",
+        "额外维度名检查统一大小写不敏感"
+      ]
+    },
+    "lewos_output_schema": {
+      "wood_leaf_dimension": {
+        "name": "lidaragent_wood_leaf",
+        "dtype": "uint8",
+        "encoding": {
+          "0": "unclassified_or_ground_or_invalid",
+          "1": "wood",
+          "2": "leaf"
+        }
+      },
+      "summary_csv": "leaf_wood_summary.csv",
+      "required_columns": [
+        "tree_id",
+        "total_points",
+        "wood_points",
+        "leaf_points",
+        "unclassified_points",
+        "wood_ratio",
+        "leaf_ratio",
+        "status"
+      ],
+      "invariants": [
+        "扩展 LAS 保留原始点数、点序、CRS、Classification、lidaragent_tree_id 及全部源字段",
+        "每个枝叶结果可追溯到输入点索引或 tree_id",
+        "支持单木 LAS 和含 lidaragent_tree_id 的多树实例 LAS（带点数/树数安全门禁）"
+      ]
+    },
+    "qsm_output_schema": {
+      "archive_format": ".zip",
+      "required_files": [
+        "qsm_cylinders.csv",
+        "qsm_summary.csv",
+        "run.json"
+      ],
+      "mesh_formats_supported": [
+        ".ply",
+        ".obj"
+      ],
+      "cylinders_csv_columns": [
+        "tree_id",
+        "cylinder_id",
+        "parent_id",
+        "branch_order",
+        "start_x",
+        "start_y",
+        "start_z",
+        "axis_x",
+        "axis_y",
+        "axis_z",
+        "radius_m",
+        "length_m",
+        "volume_m3"
+      ],
+      "summary_csv_columns": [
+        "tree_id",
+        "total_volume_m3",
+        "trunk_volume_m3",
+        "branch_volume_m3",
+        "tree_height_m",
+        "dbh_m",
+        "max_branch_order",
+        "cylinder_count",
+        "status"
+      ],
+      "invariants": [
+        "输入必须是米制坐标的单木点云或已指定 tree_id 的实例点云",
+        "输入不满足最小点数、坐标单位或木质点质量要求时，明确返回失败原因，不输出伪造模型",
+        "明确区分 LeWoS 联动建模与纯木质直通建模两种入口"
+      ]
+    }
+  },
+  "open_decisions": [
+    {
+      "id": "DEC-1",
+      "topic": "LeWoS 与 QSM Python 开源实现指定",
+      "question": "团队是否已指定会议中提到的具体 Python 开源仓库/版本，还是按候选列表验证后选定？",
+      "recommended_default": "优先调研验证 dwang520/LeWoS-py 与 Landscape-CV/PyTLidar（备选 wischmcj/pyQSM 或纯 Python/SciPy 移植）",
+      "status": "pending_confirmation"
+    },
+    {
+      "id": "DEC-2",
+      "topic": "真实单木 TLS/ULS 测试样本位置",
+      "question": "是否有指定的含枝叶单木与纯木质单木样本路径用于 M1/M2 试跑？",
+      "recommended_default": "若未指定，从 experiments/.demo_data 中筛选高质量分割单木并补充标注记录",
+      "status": "pending_confirmation"
+    },
+    {
+      "id": "DEC-3",
+      "topic": "3C 长任务全阶段自动续跑排期",
+      "question": "本轮是否严格聚焦会议纪要 M0-M5，将合并/参数批次/打包断点自动恢复保留为单独排期？",
+      "recommended_default": "本轮聚焦 M0-M5，断点自动恢复单独排期",
+      "status": "pending_confirmation"
+    }
+  ],
+  "milestones": [
+    {
+      "id": "M0",
+      "title": "基线收口与测试样本锁定",
+      "meeting_refs": [
+        "1",
+        "3",
+        "4"
+      ],
+      "status": "completed",
+      "depends_on": [],
+      "estimated_days": 0.5,
+      "objective": "清理工作区临时文件，核对并整理当前基线改动，锁定后续用于 LeWoS、QSM 与预处理复用回归的真实测试样本。",
+      "exit_criteria": [
+        "工作区清理 debug.log 等临时日志，基线改动整理归档",
+        "离线回归套件 179/179 通过",
+        "登记三类真实测试样本（样地级、含枝叶单木、纯木质单木）的路径、CRS、点数与 SHA-256"
+      ],
+      "tasks": [
+        {
+          "id": "M0-T1",
+          "title": "核对工作区改动并清理临时文件",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [],
+          "target_files": [
+            "debug.log",
+            ".gitignore"
+          ],
+          "steps": [
+            "核查 git status 中的未跟踪与已修改文件，区分源码、文档、实验脚本与临时日志",
+            "移除 debug.log 等无关运行时临时文件并确认 .gitignore 规则覆盖",
+            "按功能模块整理可提交基线（或确认交接分支策略）"
+          ],
+          "acceptance_criteria": [
+            "仓库中不再残留无用临时日志文件",
+            "离线全量测试维持 179 passed, 0 failed"
+          ],
+          "verification_commands": [
+            "git status --short",
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests"
+          ]
+        },
+        {
+          "id": "M0-T2",
+          "title": "锁定并登记真实测试样本清单",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M0-T1"
+          ],
+          "target_files": [
+            "experiments/.demo_data/phase2_samples/manifest.json"
+          ],
+          "steps": [
+            "盘点现有 experiments/.demo_data 与外部提供数据，确定样地级样本、含枝叶单木样本、纯木质单木样本",
+            "记录每个样本的文件路径、CRS、点格式、点数、高度范围、已有字段与 SHA-256",
+            "写入 manifest.json 供 M1/M2/M3/M5 复测复用"
+          ],
+          "acceptance_criteria": [
+            "至少具备 1 份样地级样本与 1 份可用真实单木样本（优先同时覆盖含枝叶与纯木质）",
+            "manifest.json 可被校验脚本读取且哈希一致"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe experiments/.demo_data/phase2_samples/verify_manifest.py"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M1",
+      "title": "LeWoS 枝叶分类接入",
+      "meeting_refs": [
+        "2",
+        "3",
+        "5"
+      ],
+      "status": "completed",
+      "depends_on": [
+        "M0"
+      ],
+      "estimated_days": 2.5,
+      "objective": "完成 LeWoS Python 开源实现评估与真实单木试跑，封装为符合统一 LAS 契约的 MCP 工具并打通 Agent、Skill 与 Web 下载。",
+      "exit_criteria": [
+        "形成 LeWoS Python 实现选型评估记录（出处、版本、许可证、依赖与兼容性）",
+        "真实单木点云试跑成功且枝叶标签合理",
+        "MCP 工具 classify_leaf_wood_lewos 挂载成功，离线单测与 Web 下载校验全绿"
+      ],
+      "tasks": [
+        {
+          "id": "M1-T1",
+          "title": "评估 LeWoS Python 开源实现并确认运行环境",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M0-T2"
+          ],
+          "target_files": [
+            "docs/LiDARAgent_LeWoS_QSM_选型记录.md"
+          ],
+          "steps": [
+            "拉取/审查 dwang520/LeWoS-py 的源码结构、许可证、版本与依赖项",
+            "在 .venv-lidar（Python 3.13 / Windows）下验证依赖安装与核心函数导入",
+            "若存在 Python 3.13 不可用重依赖，评估最小兼容适配或基于仓库 MATLAB RecursiveSegmentation_release.m 的纯 Python/SciPy 移植方案并落盘选型结论"
+          ],
+          "acceptance_criteria": [
+            "明确记录实现来源、commit/版本、许可证、依赖清单、输入坐标/点数要求",
+            "确定可在当前 Windows + Python 3.13 稳定运行的技术路线"
+          ],
+          "verification_commands": []
+        },
+        {
+          "id": "M1-T2",
+          "title": "使用真实单木点云独立试跑 LeWoS",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M1-T1"
+          ],
+          "target_files": [
+            "experiments/.demo_data/phase2_samples/lewos_smoke_report.json"
+          ],
+          "steps": [
+            "在真实单木样本上运行 LeWoS 枝叶分类（默认阈值如 ft_threshold=0.125 及关键参数对照）",
+            "记录输入点数、运行耗时、内存峰值、木质点/叶片点/未分类点数量及占比",
+            "抽检主干与树冠区域标签分布，确认无明显全木/全叶退化"
+          ],
+          "acceptance_criteria": [
+            "真实单木试跑零报错完成，结果可重复复现",
+            "试跑指标与参数记录写入 lewos_smoke_report.json"
+          ],
+          "verification_commands": []
+        },
+        {
+          "id": "M1-T3",
+          "title": "封装 LeWoS MCP 工具并落盘统一 LAS 契约",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M1-T2"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/tools/Segmentation/lewos_classification.py",
+            "mcp_llm_web/backend/tools/Segmentation/point_instances.py",
+            "mcp_llm_web/backend/app/services/mcp_service.py"
+          ],
+          "steps": [
+            "在 point_instances.py 中定义 WOOD_LEAF_DIMENSION='lidaragent_wood_leaf' 及编码常量",
+            "实现 MCP 工具 classify_leaf_wood_lewos，支持单木 LAS/LAZ 与含 lidaragent_tree_id 的实例 LAS（支持可选 tree_ids 过滤与超大规模点数门禁）",
+            "写出扩展 LAS（保留点数、点序、scales/offsets、CRS、Classification 与全部源字段）和 leaf_wood_summary.csv，打包 .zip 并注册到 mcp_service.py"
+          ],
+          "acceptance_criteria": [
+            "输出 LAS 通过点数、点序、CRS、原字段保留与 lidaragent_wood_leaf uint8 契约检查",
+            "不合法输入（非米制/空点云/无目标 tree_id/超过安全点数上限）返回明确 status=error 与原因",
+            "mcp_service 启动后可正常挂载 classify_leaf_wood_lewos"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests/test_lewos_classification.py"
+          ]
+        },
+        {
+          "id": "M1-T4",
+          "title": "接入 Web 下载、结果复用与单元测试",
+          "status": "completed",
+          "priority": "P1",
+          "depends_on": [
+            "M1-T3"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/app/api/chat.py",
+            "mcp_llm_web/backend/app/services/agent_service.py",
+            "mcp_llm_web/backend/app/services/llm_service.py",
+            "mcp_llm_web/backend/tests/test_lewos_classification.py"
+          ],
+          "steps": [
+            "在 chat.py 的 downloadable_tool_result 白名单与 reusable_result_file 中支持 LeWoS .zip 产物下载及旁路枝叶 LAS 续算给 QSM",
+            "在 llm_service.py / agent_service.py 中补充 LeWoS 参数解析与路由提示",
+            "编写离线单元测试覆盖单木分类、多树实例按 tree_id 分类、LAS 契约校验、异常门禁及下载复用"
+          ],
+          "acceptance_criteria": [
+            "新增单测全部通过，既有 179 项回归零失败",
+            "Web 接口可下载包含扩展 LAS 与 leaf_wood_summary.csv 的成果包"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M2",
+      "title": "QSM 枝干三维建模接入",
+      "meeting_refs": [
+        "2",
+        "3",
+        "5"
+      ],
+      "status": "completed",
+      "depends_on": [
+        "M1"
+      ],
+      "estimated_days": 3.5,
+      "objective": "完成开源 Python QSM 选型验证与真实单木建模试跑，封装 MCP 工具并支持纯木质直通与 LeWoS→QSM 自动联动。",
+      "exit_criteria": [
+        "确认可部署的 Python QSM 实现及输入质量门禁规范",
+        "真实单木验证直通与 LeWoS→QSM 联动两种路径，模型与结构参数表可读取且可追溯 tree_id",
+        "MCP 工具 build_tree_qsm 挂载成功，离线单测与 Web 成果下载验证通过"
+      ],
+      "tasks": [
+        {
+          "id": "M2-T1",
+          "title": "评估 Python QSM 实现与输入质量前提",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M0-T2"
+          ],
+          "target_files": [
+            "docs/LiDARAgent_LeWoS_QSM_选型记录.md"
+          ],
+          "steps": [
+            "调研并对比 Landscape-CV/PyTLidar、wischmcj/pyQSM 等 Python QSM 实现的许可证、版本、依赖与 Python 3.13/Windows 兼容性",
+            "明确输入要求：单木/木质点云要求、米制坐标、最小点数与点密度阈值、输出格式（圆柱表/汇总表/三维网格）",
+            "记录选型结论及是否需要前置 LeWoS 的判定规则"
+          ],
+          "acceptance_criteria": [
+            "选型文档完整覆盖出处、许可证、依赖、输入质量门槛与输出结构",
+            "选定方案可在当前环境导入并运行最小建模示例"
+          ],
+          "verification_commands": []
+        },
+        {
+          "id": "M2-T2",
+          "title": "真实单木试跑 QSM（直通与 LeWoS 联动）",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M2-T1",
+            "M1-T2"
+          ],
+          "target_files": [
+            "experiments/.demo_data/phase2_samples/qsm_smoke_report.json"
+          ],
+          "steps": [
+            "分别对纯木质单木点云和经 M1 LeWoS 提取的木质点云（lidaragent_wood_leaf == 1）试跑 QSM 建模",
+            "核对总材积、主干/枝干材积、树高、DBH、分支级数与圆柱数量等指标合理性",
+            "验证导出的圆柱明细 CSV 与三维网格文件可被标准工具正确读取，保存试跑报告"
+          ],
+          "acceptance_criteria": [
+            "两种输入路径均生成可读三维模型与合理结构参数",
+            "试跑版本、参数、样本哈希与输出汇总记录完整"
+          ],
+          "verification_commands": []
+        },
+        {
+          "id": "M2-T3",
+          "title": "封装 QSM MCP 工具与输入质量门禁",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M2-T2"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/tools/Segmentation/qsm_modeling.py",
+            "mcp_llm_web/backend/app/services/mcp_service.py"
+          ],
+          "steps": [
+            "实现 MCP 工具 build_tree_qsm，支持单木 LAS/LAZ、含 lidaragent_wood_leaf 的枝叶分类 LAS（自动筛木质点）及含 lidaragent_tree_id 的实例 LAS（按 tree_ids 建模）",
+            "实现输入质量检查门禁：校验米制坐标、有效木质点数下限、树高跨度与是否包含未去叶冠层风险；不满足时返回明确原因",
+            "统一输出 qsm_cylinders.csv、qsm_summary.csv、三维模型网格文件与 run.json，打包 .zip 并注册到 mcp_service.py"
+          ],
+          "acceptance_criteria": [
+            "所有输出记录均携带输入 tree_id 溯源字段",
+            "不合规输入（非米制/点数过少/空木质点/无指定 tree_id）返回清晰可读的报错信息",
+            "MCP 工具目录可正确挂载 build_tree_qsm"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests/test_qsm_modeling.py"
+          ]
+        },
+        {
+          "id": "M2-T4",
+          "title": "接入 Web 下载、LeWoS→QSM 联动测试",
+          "status": "completed",
+          "priority": "P1",
+          "depends_on": [
+            "M2-T3"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/app/api/chat.py",
+            "mcp_llm_web/backend/app/services/agent_service.py",
+            "mcp_llm_web/backend/app/services/llm_service.py",
+            "mcp_llm_web/backend/tests/test_qsm_modeling.py"
+          ],
+          "steps": [
+            "在 chat.py 的 downloadable_tool_result 中加入 build_tree_qsm (.zip) 白名单",
+            "在 llm_service.py 与 agent_service.py 中完善单工具路由及 LeWoS 成果自动衔接 QSM 的逻辑",
+            "编写离线单测覆盖直通建模、LeWoS 木质点筛选建模、多树追溯与输入拒止门禁"
+          ],
+          "acceptance_criteria": [
+            "新增单测与全量回归测试全部通过",
+            "Web 接口可正常下载 QSM 成果包并校验 ZIP 内容"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M3",
+      "title": "既有预处理工具梳理与复用重构",
+      "meeting_refs": [
+        "6",
+        "3",
+        "5"
+      ],
+      "status": "completed",
+      "depends_on": [
+        "M0"
+      ],
+      "estimated_days": 2.0,
+      "objective": "梳理各分割与新工具的地面分类、高度归一化与 CHM 生成步骤，消除重复实现并建立统一可复用的预处理共享层。",
+      "exit_criteria": [
+        "产出 6 类工具的预处理输入/输出/单位/假设对照表",
+        "消除 ground.py / normalization.py / Product/chm.py 的三份重复 CSF 代码，并为 chm.py 补齐跨平台回退",
+        "同一份合格预处理输入在适用工具间复用，真实样地改造前后对照无精度退化"
+      ],
+      "tasks": [
+        {
+          "id": "M3-T1",
+          "title": "梳理各工具预处理依赖与假设差异矩阵",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M0-T2"
+          ],
+          "target_files": [
+            "docs/LiDARAgent_预处理复用矩阵.md"
+          ],
+          "steps": [
+            "逐一核对 SegmentAnyTree、TreeLearn、PyCrown、Watershed、LeWoS、QSM 的地面处理、HAG 归一化、CHM 生成与坐标系/单位假设",
+            "标明哪些步骤输入输出一致可直接共用，哪些因算法假设不同需保留专用步骤并在调用约定中说明"
+          ],
+          "acceptance_criteria": [
+            "对照表完整覆盖 6 类工具的字段、单位、坐标系、输入来源与默认参数"
+          ],
+          "verification_commands": []
+        },
+        {
+          "id": "M3-T2",
+          "title": "抽离共享地面滤波 / HAG / CHM 复用实现",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M3-T1"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/tools/Preprocessing/ground.py",
+            "mcp_llm_web/backend/tools/Preprocessing/normalization.py",
+            "mcp_llm_web/backend/tools/Product/chm.py",
+            "mcp_llm_web/backend/tools/Segmentation/point_instances.py",
+            "mcp_llm_web/backend/tools/Segmentation/watershed_segmentation.py",
+            "mcp_llm_web/backend/app/services/forest_agents.py"
+          ],
+          "steps": [
+            "将 CSF 子进程执行与 _fallback_ground_filter 统一收敛到 ground.py 公共函数，由 normalization.py 与 Product/chm.py 直接复用（同时解决 chm.py 在无 CSF 环境下崩溃的问题）",
+            "评估并统一 normalization.py 与 point_instances.py 的地面 IDW 高度归一化逻辑，支持在保留原始 Z 的同时写出/沿用 lidaragent_hag",
+            "让 watershed_segmentation.py 的内部 CHM/归一化构建优先复用既有 HAG 字段与共享栅格构建函数，减少重复实现",
+            "在 PreprocessingAgent 中明确记录并透传复用的预处理产物（已有 HAG / 地面点分类 / 已配准 CHM）"
+          ],
+          "acceptance_criteria": [
+            "代码库中不再存在多份复制粘贴的 _CSF_SCRIPT",
+            "Product/chm.py 在无 CSF 环境下可自动回退生成有效 CHM",
+            "既有 179+ 项回归测试全部通过"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests"
+          ]
+        },
+        {
+          "id": "M3-T3",
+          "title": "真实样地重构前后对照验证",
+          "status": "completed",
+          "priority": "P1",
+          "depends_on": [
+            "M3-T2"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/tests/test_preprocessing_reuse.py",
+            "experiments/.demo_data/phase2_samples/preprocessing_reuse_compare.json"
+          ],
+          "steps": [
+            "在真实样地（如 c03）上分别使用原始点云、已带 lidaragent_hag 的点云及已配准 CHM 运行适用分割工具，比对改造前后树数、实例 LAS 契约与树高/冠幅/胸径结果",
+            "新增离线回归测试验证同一份合格预处理输入在多个适用工具间复用且保留源字段"
+          ],
+          "acceptance_criteria": [
+            "对照报告确认实例 LAS 契约、可读性与指标无异常回退",
+            "新增预处理复用测试全部通过"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests/test_preprocessing_reuse.py"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M4",
+      "title": "DeepSeek 部署收口与主从 Agent / 生态用户 Skill 升级",
+      "meeting_refs": [
+        "1",
+        "4",
+        "5",
+        "6"
+      ],
+      "status": "completed",
+      "depends_on": [
+        "M1",
+        "M2",
+        "M3"
+      ],
+      "estimated_days": 2.0,
+      "objective": "收口 DeepSeek 标准部署入口并解除单域名硬编码，扩展主从 Agent 编排覆盖全工具链，升级面向生态用户的全流程 Skills。",
+      "exit_criteria": [
+        "默认配置、配置样例、启动脚本与 README 完全对齐 DeepSeek 部署路径",
+        "主 Agent 完整支持「预处理 → 分割（含大点云分块） → LeWoS → QSM / 逐树参数」编排及常用参数透传",
+        "forest-workflow/SKILL.md 升级为面向生态用户的完整操作与调用规范"
+      ],
+      "tasks": [
+        {
+          "id": "M4-T1",
+          "title": "收口 DeepSeek 默认配置与跨平台启动说明",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M0-T1"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/app/core/config.py",
+            "mcp_llm_web/backend/app/services/llm_service.py",
+            "mcp_llm_web/.env.api.example",
+            "mcp_llm_web/start_all.sh",
+            "README.md"
+          ],
+          "steps": [
+            "核实 DeepSeek 正式模型名（如 deepseek-chat），将 config.py 缺省配置与 .env.api.example 对齐至 DeepSeek API（同时保留通过环境变量切回本地 forestmind 的方式）",
+            "改造 llm_service.py 的 uses_deepseek_api()，支持显式 LLM_TOOL_CALL_MODE 开关或自定义兼容网关 URL，不再只认 api.deepseek.com 单一主机名",
+            "清理 start_all.sh 中的硬编码个人路径 /home/may/...，并在 README.md 中对齐 Windows 与 Linux 干净环境启动文档"
+          ],
+          "acceptance_criteria": [
+            "不依赖个人绝对路径，按 README 从干净环境设置 LLM_API_KEY 即可直接以 DeepSeek 模式启动",
+            "全量离线回归在 conftest.py 隔离下保持 100% 通过"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests"
+          ]
+        },
+        {
+          "id": "M4-T2",
+          "title": "扩展主从 Agent 编排覆盖 LeWoS / QSM 与算法参数透传",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M1-T4",
+            "M2-T4",
+            "M3-T2"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/app/services/deepseek_workflow.py",
+            "mcp_llm_web/backend/app/services/forest_agents.py",
+            "mcp_llm_web/backend/tests/test_deepseek_forest_workflow.py"
+          ],
+          "steps": [
+            "在 forest_agents.py 中新增枝叶分类/建模子模块调度（或扩展 ForestParameterAgent / StructuralModelingAgent），支持单木分割后联动 LeWoS 与 QSM，以及单木直接触发 LeWoS→QSM 或纯木质直通 QSM",
+            "在 deepseek_workflow.py 的 analyze_forest schema 中支持透传常用显式分割与建模参数（如 chm_resolution_m、min_distance_m、ft_threshold、tree_ids 等）",
+            "补充主从 Agent 编排的离线端到端 Mock 回归测试"
+          ],
+          "acceptance_criteria": [
+            "单条自然语言请求可正确编排多步骤工具并打包可下载成果",
+            "自定义算法参数可准确透传至对应 MCP 工具而不被丢弃"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests/test_deepseek_forest_workflow.py"
+          ]
+        },
+        {
+          "id": "M4-T3",
+          "title": "编写面向生态用户的全流程 Skill",
+          "status": "completed",
+          "priority": "P1",
+          "depends_on": [
+            "M3-T1",
+            "M4-T2"
+          ],
+          "target_files": [
+            "mcp_llm_web/backend/app/skills/forest-workflow/SKILL.md"
+          ],
+          "steps": [
+            "系统扩充 forest-workflow/SKILL.md，涵盖 ALS/ULS/TLS 场景方法选择、预处理复用顺序、大点云自动分块触发/确认/重试条件、LeWoS 与 QSM 联动及直通条件、输出字段与常见异常解读",
+            "确保 Skill 中的工具名、触发阈值、字段名与后端实际实现严格一致"
+          ],
+          "acceptance_criteria": [
+            "Skill 完整覆盖从点云输入到参数提取与三维建模的全流程操作与复用约定",
+            "DeepSeek 工作流测试验证系统提示准确加载最新 Skill"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests/test_deepseek_forest_workflow.py"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "M5",
+      "title": "全链路验收测试与版本封板交付",
+      "meeting_refs": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6"
+      ],
+      "status": "completed",
+      "depends_on": [
+        "M4"
+      ],
+      "estimated_days": 1.5,
+      "objective": "执行离线全量回归与干净环境真实 DeepSeek Web 端到端实测，更新文档与架构图并完成可交付版本封板。",
+      "exit_criteria": [
+        "全量离线回归 200+ 项 0 失败",
+        "真实 DeepSeek API 下 A–E 五个 Web 端到端场景全部通过并留存下载产物校验报告",
+        "更新交付复测文档、架构图并完成干净版本归档"
+      ],
+      "tasks": [
+        {
+          "id": "M5-T1",
+          "title": "执行干净环境真实 DeepSeek Web 端到端验收",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M4-T1",
+            "M4-T2",
+            "M4-T3"
+          ],
+          "target_files": [
+            "experiments/.demo_data/phase2_acceptance/report.json"
+          ],
+          "steps": [
+            "按 README 从干净环境使用真实 DeepSeek API 启动后端并核对全部 MCP 工具加载",
+            "依次实测场景 A（小样地分割+树高/冠幅/胸径）、场景 B（单木 LeWoS→QSM）、场景 C（纯木质单木直通 QSM）、场景 D（预处理复用对照）与场景 E（分块回归抽检）",
+            "逐项校验下载 ZIP、CRC/SHA-256、LAS 字段契约与 CSV/模型可读性，写入验收报告"
+          ],
+          "acceptance_criteria": [
+            "A/B/C/D/E 五个场景均产出可下载、通过契约与完整性校验的真实产物",
+            "验收报告留存真实模型配置（脱敏）、样本哈希、耗时与校验结果"
+          ],
+          "verification_commands": []
+        },
+        {
+          "id": "M5-T2",
+          "title": "运行全量离线回归与文档/架构图更新封板",
+          "status": "completed",
+          "priority": "P0",
+          "depends_on": [
+            "M5-T1"
+          ],
+          "target_files": [
+            "docs/LiDARAgent_MindMap.md",
+            "docs/LiDARAgent_阶段二交付与复测_202612XX.md"
+          ],
+          "steps": [
+            "执行全量离线 pytest 套件，确认所有新旧用例 0 失败",
+            "更新 LiDARAgent_MindMap.md 中的已挂载 MCP 工具数与 LeWoS/QSM/预处理复用状态",
+            "编写阶段二交付与复测报告（含复测命令、脱敏配置与实测结果）并整理提交"
+          ],
+          "acceptance_criteria": [
+            "pytest 全量套件 0 失败",
+            "文档、代码、配置样例与实测报告口径完全一致"
+          ],
+          "verification_commands": [
+            ".venv-lidar/Scripts/python.exe -m pytest -q mcp_llm_web/backend/tests",
+            "git status --short"
+          ]
+        }
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "id": "RISK-1",
+      "risk": "Python 3.13 + Windows 下开源 LeWoS / QSM 依赖包无预编译 wheel（如 open3d / igraph）",
+      "severity": "high",
+      "mitigation": "优先在 M1-T1 / M2-T1 做独立导入验证；优先用纯 NumPy/SciPy 适配替换重依赖；若必须独立解释器则利用 MCP stdio 子进程隔离配置轻量专用 venv。"
+    },
+    {
+      "id": "RISK-2",
+      "risk": "稀疏 ALS 或整场亿级点云被直接送入 LeWoS / QSM 导致 OOM 或严重失真",
+      "severity": "high",
+      "mitigation": "在工具入口与 SKILL.md 双层实施单木/树号、点数上限与米制坐标门禁，不满足条件时明确解释原因并引导用户先做单木分割或筛选指定树号。"
+    },
+    {
+      "id": "RISK-3",
+      "risk": "M3 预处理复用重构引入分割精度或 HAG 数值漂移",
+      "severity": "medium",
+      "mitigation": "在 M3-T3 对同一真实样地做改造前后逐项数值对照，并保留算法特定假设的独立参数路径。"
+    },
+    {
+      "id": "RISK-4",
+      "risk": "DeepSeek 模型名、限流或代理网关差异导致部署启动异常",
+      "severity": "medium",
+      "mitigation": "解耦 uses_deepseek_api() 的域名硬编码并在 M5-T1 以干净环境真实 Key 跑通端到端验收。"
+    }
+  ],
+  "out_of_scope_separate_schedule": [
+    "3C 超大点云合并、参数批次与最终打包阶段的服务崩溃后全自动断点恢复",
+    "单次连续从 1 亿点上传跑到最终 ZIP 下载的全程不中断稳定性压测",
+    "单木现场实测冠宽真值表按 reference_id 接入评估"
+  ]
+}

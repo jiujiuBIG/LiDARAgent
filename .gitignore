@@ -8,3 +8,4 @@ mcp_llm_web/backend/data/*.db
 mcp_llm_web/backend/data/results/
 mcp_llm_web/backend/data/uploads/
 .venv-lidar/
+/debug.log

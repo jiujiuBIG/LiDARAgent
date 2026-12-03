@@ -384,7 +384,7 @@
                         <div className="h-full flex flex-col items-center justify-center text-center">
                           <div className="text-6xl mb-4">🌲</div>
                           <h2 className="text-2xl font-bold text-gray-700 mb-2">LiDAR Agent</h2>
-                          <p className="text-gray-500 mb-6">点云智能分析系统 - 基于 DeepSeek-R1-Distill-Qwen 32B</p>
+                          <p className="text-gray-500 mb-6">面向生态遥感的点云智能分析系统</p>
                           <div className="flex gap-2 flex-wrap justify-center max-w-lg">
                             <span className="px-3 py-1 bg-gray-100 text-gray-600 rounded-full text-sm">点云预处理</span>
                             <span className="px-3 py-1 bg-gray-100 text-gray-600 rounded-full text-sm">单木分割</span>
@@ -421,6 +421,7 @@
                                     filename: msg.reusable_result.filename,
                                     file_type: {
                                       crown_points: '树冠点云',
+                                      leaf_wood: '枝叶分类点云',
                                       tree_instances: '单木实例点云'
                                     }[msg.reusable_result.kind] || '点云成果'
                                   })}

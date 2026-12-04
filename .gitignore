@@ -2,7 +2,13 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
-experiments/**/.demo_data/
+/docs/
+/experiments/
+/REMOTE_CONNECTION.md
+/DEVELOPMENT_STANDARDS.md
+/ACCEPTANCE_TEST_RULES.md
+/HANDOFF_NEXT_ITERATION.md
+/LiDARAgent_修改说明.docx
 mcp_llm_web/.env
 mcp_llm_web/backend/data/*.db
 mcp_llm_web/backend/data/results/
